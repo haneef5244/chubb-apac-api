@@ -127,3 +127,43 @@ Points the AI raised along the way:
 - `await ProduceAsync(...)` sends and waits for that ack; our code writes no ack logic.
 - `Acks = All` is a durability setting (how many replicas must store the message), not a delivery guarantee.
 - At-least-once comes from acks + retries + marking `PublishedAt` only after the ack. Dedupe on the consumer side makes the effect exactly-once.
+
+### 15. Entities review: overrode Azure AD as the source of roles
+**AI proposed:** Staff roles (`Officer` / `Manager`) come from Azure AD app roles in the token.
+**Overrode:** Many organisations don't have a clean role-to-access mapping in their AD. Roles should live in our app, where the mapping is explicit.
+**AI follow-up (accepted):** With roles in our DB, JIT-created staff must get **no roles by default**. Otherwise anyone in the tenant could sign in and approve claims. A manager grants roles; the first manager is seeded from config.
+
+### 16. Designed RBAC: users, roles, permissions, enforcement
+**I set the structure:** users table, roles table, role → access mapping, and how access is validated.
+**Decisions:**
+- **One `users` table + `claimant_profiles` / `staff_profiles` (1:1).** I asked what happens when claimants and staff need different details; profile tables answer that without nullable sprawl. The AI reversed its earlier "separate Claimant/StaffMember tables" suggestion: with RBAC, roles need one table to attach to.
+- **`IdentityProvider` (`Local` / `AzureAd`)** says how a user logs in. We don't store the token issuer; it's config.
+  - Tokens are routed to the right validator by `iss`, then fully validated.
+  - Azure AD users are matched by `oid`, never by email (account-takeover risk). Email is unique per provider.
+- **Flat roles** (`Claimant`, `Officer`, `Manager`): no hierarchy table; Manager gets Officer's permissions explicitly.
+- **Permissions are actions, not pages.** `/api/me` returns permissions; Angular maps its own routes to permissions. 401 → login, 403 → access denied, no role → access pending.
+- **Role → permission mapping seeded via migration** (reviewed in code); an admin UI is out of scope.
+- **Staff profile details** aren't in a standard Azure AD token, so the manager fills them in when granting a role.
+
+### 17. Permission caching: explored, then deferred
+**AI first proposed:** In-memory cache, 60s TTL.
+**I challenged:**
+- Why only 60s?
+  - AI: the TTL bounds how long a revoked permission keeps working, because an in-memory cache is only invalidated on one instance.
+- Why not no expiry?
+  - AI: multi-instance staleness, crash between commit and evict, out-of-band DB changes and unbounded memory would all become permanent.
+- Use Redis cache-aside instead?
+  - AI: right pattern; it fixes multi-instance invalidation. But a reader can write stale permissions back after the manager's delete (cache-aside race).
+- Lock the row FOR UPDATE and update Redis in the same transaction?
+  - AI: Postgres readers don't wait on row locks (MVCC), and Redis isn't in the Postgres transaction (the dual write again).
+  - Locking works only if readers also take `FOR SHARE` and hold it through their Redis write: correct, but DB locks across a Redis call.
+- Use Redis locks?
+  - AI explained the mechanics:
+    - acquire with `SET NX PX`
+    - release with a token-checked Lua delete
+    - waiters retry with backoff until a timeout, then fall back to the DB
+  - Limitation: the lock can expire while a stalled holder is still working.
+  - The simplest correct option: readers `SET NX`, the manager overwrites after commit.
+
+**AI also corrected itself:** caching was premature. The permission lookup is a ~1ms indexed join.
+**Decision:** No cache for now; permissions are read from the DB per request (immediate revocation). The Redis design and its three race fixes are documented as the scaling plan (ARCHITECTURE §10).

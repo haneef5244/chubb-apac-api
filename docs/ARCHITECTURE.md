@@ -1,36 +1,38 @@
 # Claims Platform — Architecture & Domain Design
 
-> Status: **v2 — open questions resolved; ready for domain implementation**
+> Status: **v3: users & RBAC model decided; ready for domain implementation**
 
 ## 1. Scope (what we build, what we deliberately don't)
 
-**In scope — the core claim flow end to end:**
+**In scope: the core claim flow end to end.**
 
 | Actor | Can do |
 |---|---|
 | **Claimant** | Register / log in (local account) → submit a claim → see its status, timeline and notifications |
 | **Claims Officer** | Log in via Azure AD (Entra ID) → see claims auto-assigned to them → approve or reject |
-| **Claims Manager** | Approve/reject **any** claim (e.g. officer on leave, high-value) + an overview: workload per officer, claims by status, unassigned claims, outstanding exposure |
+| **Claims Manager** | Approve/reject **any** claim (e.g. officer on leave, high-value), grant staff roles, and an overview: workload per officer, claims by status, unassigned claims, outstanding exposure |
 
-**Out of scope (named so the cut is explicit — candidates for "more time"):**
+**Out of scope (named so the cut is explicit; candidates for "more time"):**
 - "Request more information" loop (adds `InfoRequested` state + claimant document upload)
 - Settlement / payment after approval, partial approvals with negotiation
 - Policy validation against a policy admin system (policy number is captured, not verified)
 - Document/photo uploads, fraud scoring, FX conversion across markets
 - Email/SMS delivery (notifications are in-app only)
+- Admin UI for editing the role → permission mapping (it's seeded; see §6)
 
 ## 2. Architecture
 
 **One deployable .NET service (modular monolith) + Postgres + Kafka.**
 
 ```
- ┌──────────────── Angular SPA (one app, role-based areas) ─────────────────┐
- │   /claimant/*  (local JWT)            /staff/*  (Azure AD JWT via MSAL)  │
+ ┌──────────────── Angular SPA (one app, permission-based areas) ───────────┐
+ │   claimant pages (local JWT)          staff pages (Azure AD token, MSAL) │
  └───────────────────────────────┬──────────────────────────────────────────┘
                                  │ REST / JSON  (OpenAPI contract)
  ┌───────────────────────────────▼──────────────────────────────────────────┐
  │ Claims.Api  (ASP.NET Core minimal APIs)                                  │
- │   Auth: 2 JWT schemes → "Claimant" (self-issued) | "Staff" (Entra ID)    │
+ │   AuthN: 2 JWT schemes (local | Azure AD), selected by token issuer      │
+ │   AuthZ: RBAC — permissions loaded from DB per request                   │
  │   Endpoints → Domain (state machine) → EF Core  ──┐                      │
  │                                                    │ same DB transaction │
  │   OutboxPublisher (BackgroundService) ◄── outbox ◄─┘                     │
@@ -49,7 +51,7 @@
 ### Why one service, not microservices
 - The domain is small and highly cohesive: every operation touches the `Claim` aggregate. Splitting it would mean distributed transactions or eventual consistency on the core write path for no benefit.
 - 2–3 hour budget: a second service costs time on plumbing, not domain.
-- Boundaries are still drawn **in code** (Domain / Infrastructure / Api), and the Kafka consumer is already decoupled — notifications or reporting could be extracted into their own service by moving the consumer, without touching the claims write path.
+- Boundaries are still drawn **in code** (Domain / Infrastructure / Api), and the Kafka consumers are already decoupled. Notifications or reporting could be extracted into their own service by moving a consumer, without touching the claims write path.
 
 ### Where the background workers run (known risk)
 `OutboxPublisher`, `ClaimAssigner` and `NotificationProjector` run as `BackgroundService`s **inside the API process** for now, so a single `docker compose up` starts everything.
@@ -59,7 +61,7 @@ This is a deliberate shortcut, not the target design:
 - Workers and request handling compete for CPU, memory and the DB connection pool.
 - They can't be scaled independently.
 
-**Planned enhancement:** move both workers into a separate `Claims.Worker` host (`dotnet new worker`), deployed and scaled on its own. The worker code lives in `Claims.Infrastructure`, so this is a new host project, not a rewrite. See §10.
+**Planned enhancement:** move the workers into a separate `Claims.Worker` host (`dotnet new worker`), deployed and scaled on its own. The worker code lives in `Claims.Infrastructure`, so this is a new host project, not a rewrite. See §10.
 
 ### REST vs Kafka — the rule
 **REST for anything a user is waiting on; Kafka for consequences of a state change.**
@@ -69,9 +71,10 @@ This is a deliberate shortcut, not the target design:
 | Register / login | REST | Synchronous by nature |
 | Submit claim | REST | Claimant needs the claim number back immediately; validation errors must be shown inline |
 | Approve / reject | REST | Must be validated against current state *now* (officer and manager racing → 409 Conflict) |
+| Grant staff roles | REST | Manager action, immediate result |
 | Read queues, claim detail, overview | REST | Queries |
 | **Officer assignment** | **Kafka** (`ClaimAssigner` consumes `ClaimSubmitted`) | Nobody is waiting on it; keeps submission fast; this is the system's "async claims processing" step |
-| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: assignment and claimant notifications today; email/SMS, payments, fraud checks, BI tomorrow — added as new consumers without changing the claims service |
+| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: assignment and claimant notifications today; email/SMS, payments, fraud checks, BI tomorrow. Added as new consumers without changing the claims service |
 
 **Transactional outbox:** a state change and its event are written in the *same* DB transaction; a background publisher ships outbox rows to Kafka. This avoids the dual-write problem (DB committed but Kafka publish failed, or vice-versa). Delivery is at-least-once, so consumers are idempotent (dedupe on event id).
 
@@ -132,82 +135,137 @@ Nothing writes to Kafka directly, consumers included: every event goes through t
 | Consumer crashes after its DB write, before committing the offset | `ClaimAssigner`: claim no longer `Submitted`, so skip. `NotificationProjector`: unique `SourceEventId` |
 
 ### Frontend ↔ backend contract
-Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.json`) and the Angular client/types are generated from that document — no hand-written DTOs on the frontend.
+Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.json`) and the Angular client/types are generated from that document. No hand-written DTOs on the frontend.
 
 ## 3. Core Entities
 
-Kept deliberately small — five tables plus the outbox.
-
 ```
-Claimant 1 ──── * Claim * ──── 0..1 StaffMember (assigned officer)
-                    │
-                    ├── * ClaimStatusChange   (timeline / audit trail)
-                    │
-Claimant 1 ──── * Notification * ──── 1 Claim
+users ─┬─ 0..1 claimant_profiles
+       ├─ 0..1 staff_profiles
+       └─ *  user_roles * ── roles ── * role_permissions * ── permissions
+
+users (claimant) 1 ── * claims * ── 0..1 users (assigned officer)
+                          │      * ── 0..1 users (decided by)
+                          └── * claim_status_changes
+
+users (claimant) 1 ── * notifications * ── 1 claims
+
+outbox_messages   (infrastructure, no FKs)
 ```
 
-### Claimant  *(local account — registers in our app)*
+### Identity & access
+
+#### users  *(one table for everyone: identity and the anchor for roles)*
 | Field | Type | Notes |
 |---|---|---|
 | Id | Guid | |
-| Email | string | unique, login id |
-| PasswordHash | string | ASP.NET Core `PasswordHasher` (PBKDF2) |
-| FullName | string | |
+| IdentityProvider | `Local \| AzureAd` | how the user logs in: `Local` = our email/password (claimants); `AzureAd` = Microsoft sign-in (staff) |
+| Email | string | unique per provider: `(IdentityProvider, Email)` |
+| DisplayName | string | for AzureAd: refreshed from the token on every login |
 | PhoneNumber | string? | |
-| CreatedAt | DateTimeOffset | |
+| PasswordHash | string? | `Local` only (ASP.NET `PasswordHasher`, PBKDF2) |
+| ExternalSubjectId | string? | `AzureAd` only: the token's `oid`; unique |
+| CreatedAt, LastSeenAt | DateTimeOffset | |
 
-### StaffMember  *(identity lives in Azure AD — we only keep a local shadow)*
+- DB check constraint: `Local` ⇒ `PasswordHash` set; `AzureAd` ⇒ `ExternalSubjectId` set.
+- **Accounts are never linked by email.** An employee can be a claimant (personal account) and staff (Azure AD) as two separate users. Azure AD users are matched by `oid` only.
+- We store our own `IdentityProvider` label, not the token's `iss`. The issuer is config (one tenant assumed); a `TenantId` column would be added if APAC turned out to use one Azure AD tenant per country.
+
+Why one table: roles attach to one place, and a claim's claimant, assigned officer and decider all reference the same table.
+
+#### claimant_profiles  *(1:1 with users; claimant-specific details)*
+| Field | Type |
+|---|---|
+| UserId | Guid (PK + FK) |
+| DateOfBirth | DateOnly |
+| Address | string |
+
+#### staff_profiles  *(1:1 with users; staff-specific details)*
+| Field | Type | Notes |
+|---|---|---|
+| UserId | Guid (PK + FK) | |
+| EmployeeId | string? | filled in by the manager when granting a role (not in a standard Azure AD token) |
+| Department | string? | same |
+
+Created **empty** on a staff member's first login. Pulling these from Azure AD (optional token claims or Microsoft Graph) is a future enhancement.
+
+#### roles, permissions, role_permissions, user_roles  *(RBAC)*
+- `roles`: Id, Name (`Claimant`, `Officer`, `Manager`). **Flat**: no hierarchy; Manager is granted Officer's permissions explicitly.
+- `permissions`: Id, Name (below).
+- `role_permissions`: RoleId, PermissionId. **Seeded via EF migration**; changes go through code review.
+- `user_roles`: UserId, RoleId, AssignedById?, AssignedAt. Many-to-many, so a user can hold several roles later.
+
+| Permission | Claimant | Officer | Manager |
+|---|---|---|---|
+| `claims.submit` | ✅ | | |
+| `claims.view-own` | ✅ | | |
+| `notifications.view-own` | ✅ | | |
+| `claims.view-all` | | ✅ | ✅ |
+| `claims.decide-assigned` | | ✅ | ✅ |
+| `claims.decide-any` | | | ✅ |
+| `overview.view` | | | ✅ |
+| `staff.manage` | | | ✅ |
+
+Role rules (enforced in the domain):
+- `Claimant` only for `Local` users; `Officer` / `Manager` only for `AzureAd` users. A claimant can never be granted staff access.
+- Registration assigns `Claimant` automatically.
+- **Staff get no roles on first login** (no access by default). A manager grants roles. The first manager is seeded from config.
+
+### Claims
+
+#### claims  *(the aggregate root: owns all state-transition rules)*
 | Field | Type | Notes |
 |---|---|---|
 | Id | Guid | |
-| AzureAdObjectId | string | unique — the `oid` claim from the Entra token |
-| DisplayName, Email | string | refreshed from token claims on each login |
-| Role | enum `Officer \| Manager` | from Entra **app roles** in the token, not managed by us |
-| LastSeenAt | DateTimeOffset | |
-
-No registration endpoint for staff: the record is **upserted just-in-time** on first authenticated request. Why keep a local row at all? Claims need a stable FK for "assigned officer", and the manager overview needs names without calling Graph.
-
-### Claim  *(the aggregate root — owns all state-transition rules)*
-| Field | Type | Notes |
-|---|---|---|
-| Id | Guid | |
-| ClaimNumber | string | human-friendly, e.g. `SG-MTR-2026-000123` |
-| ClaimantId | Guid | FK |
+| ClaimNumber | string | e.g. `SG-MTR-2026-000123`: market, type, year, global Postgres sequence |
+| ClaimantId | Guid | FK → users |
 | PolicyNumber | string | captured, not verified (out of scope) |
-| Market | enum | SG, HK, MY, TH, ID, AU *(assumed six — to confirm)* |
+| Market | enum | six countries; placeholder codes SG, HK, MY, TH, ID, AU |
 | Type | enum | Motor, Property |
 | IncidentDate | DateOnly | must not be in the future |
 | IncidentDescription | string | |
-| ClaimedAmount | decimal | > 0 |
-| Currency | string | ISO-4217, derived from market |
-| Status | enum | see state machine |
-| AssignedOfficerId | Guid? | FK → StaffMember |
+| ClaimedAmount | decimal(18,2) | > 0 |
+| Currency | string(3) | ISO-4217, **derived from Market** (not user input) |
+| Status | enum | `Submitted \| UnderReview \| Approved \| Rejected` |
+| AssignedOfficerId | Guid? | FK → users |
+| AssignedAt | DateTimeOffset? | tie-break for least-loaded assignment; workload metrics |
 | ApprovedAmount | decimal? | set on approval, ≤ ClaimedAmount |
 | DecisionReason | string? | mandatory on rejection |
+| DecidedById | Guid? | FK → users: the officer **or manager** who decided |
 | SubmittedAt, DecidedAt | DateTimeOffset / ? | DecidedAt drives "time to decision" |
-| Version | concurrency token | optimistic locking (Postgres `xmin`) |
+| Version | `xmin` | optimistic concurrency |
 
-### ClaimStatusChange  *(append-only timeline — what the claimant sees as "progress")*
+State changes only through methods on `Claim`. Each method checks the rules, updates fields, appends a status change and records a domain event (which becomes an outbox row on save):
+
+```csharp
+public static Claim Submit(Guid claimantId, SubmitClaimDetails details, TimeProvider clock);
+public void AssignTo(Guid officerId, TimeProvider clock);                                   // Submitted → UnderReview
+public void Approve(Decider decider, decimal amount, string? note, TimeProvider clock);    // → Approved
+public void Reject(Decider decider, string reason, TimeProvider clock);                    // → Rejected
+// Decider = (UserId, CanDecideAny): built from the caller's permissions
+```
+
+#### claim_status_changes  *(append-only timeline: the claimant's "progress")*
 | Field | Type |
 |---|---|
 | Id, ClaimId | Guid |
 | FromStatus | enum? (null on submission) |
 | ToStatus | enum |
-| ActorType | Claimant \| Staff \| System (auto-assignment) |
+| ActorType | `Claimant \| Staff \| System` (System = auto-assignment) |
 | ActorId | Guid? (null for System) |
 | Note | string? |
 | OccurredAt | DateTimeOffset |
 
-### Notification  *(written by the Kafka consumer — in-app "progress update")*
+#### notifications  *(written only by the Kafka consumer)*
 | Field | Type |
 |---|---|
 | Id, ClaimantId, ClaimId | Guid |
 | Message | string |
-| SourceEventId | Guid — unique, makes the consumer idempotent |
+| SourceEventId | Guid: unique, makes the consumer idempotent |
 | CreatedAt, ReadAt? | DateTimeOffset |
 
-### OutboxMessage  *(infrastructure, not domain)*
-Id, Type, Key (claimId), Payload (jsonb), OccurredAt, PublishedAt?
+#### outbox_messages  *(infrastructure, not domain)*
+Id (= event id), Type, Key (claimId), Payload (jsonb), OccurredAt, PublishedAt?
 
 ## 4. Claim State Machine
 
@@ -221,18 +279,19 @@ Id, Type, Key (claimId), Payload (jsonb), OccurredAt, PublishedAt?
 
 Rules enforced inside `Claim` (not in endpoints), so they are unit-testable:
 - Only `Submitted` claims can be assigned; assignment sets the officer and moves to `UnderReview`.
-- Only the **assigned officer** or **any manager** can decide.
+- Deciding requires `claims.decide-any`, **or** `claims.decide-assigned` and being the assigned officer.
 - Approve: `0 < ApprovedAmount ≤ ClaimedAmount`. Reject: reason required.
 - `Approved` / `Rejected` are terminal.
 - Every transition appends a `ClaimStatusChange` and raises a domain event → outbox.
 
 ### Auto-assignment
 - **Trigger:** `ClaimAssigner` consumes `ClaimSubmitted` from Kafka.
-- **Strategy: least-loaded.** The active officer with the fewest `UnderReview` claims; ties go to the officer assigned least recently.
+- **Eligible:** users holding the `Officer` role (managers are not in the rotation; staff without a role never are).
+- **Strategy: least-loaded.** The officer with the fewest `UnderReview` claims; ties go to the officer whose latest `AssignedAt` is oldest.
 - **Market is ignored:** any officer can be assigned any market's claim (the brief doesn't require market matching). Market-aware routing is a future enhancement.
 - **Idempotent:** if the claim is no longer `Submitted` (event redelivered), the consumer skips it.
 - **No officer available: pause, don't skip.**
-  - Before consuming, `ClaimAssigner` checks whether any active officer exists. If none, it calls `consumer.Pause()` and re-checks every ~10s, then `Resume()`s once an officer has logged in (JIT `StaffMember` creation).
+  - Before consuming, `ClaimAssigner` checks whether any officer exists. If none, it calls `consumer.Pause()` and re-checks every ~10s, then `Resume()`s once a manager has granted someone the `Officer` role.
   - The claim waits as `Submitted` / unassigned in the DB and is visible in the manager overview as "unassigned".
   - Uses `Pause()` instead of just not calling `Consume()`: a consumer that stops polling for longer than `max.poll.interval.ms` (5 min) is evicted from the group and triggers a rebalance. A paused consumer keeps polling and stays in the group.
   - If officers disappear between the check and the assignment, the consumer doesn't commit and pauses again.
@@ -241,47 +300,89 @@ Rules enforced inside `Claim` (not in endpoints), so they are unit-testable:
 
 ## 5. Liability exposure (manager overview)
 
-- **Outstanding exposure** = Σ `ClaimedAmount` of claims in `Submitted` + `UnderReview` — the reserve-style figure for claims not yet decided.
-- **Approved liability** = Σ `ApprovedAmount` of `Approved` claims (not yet settled — settlement is out of scope).
-- Grouped **by market/currency** — no FX conversion; summing SGD with AUD would be wrong, so we don't.
-- Also: counts by status, open claims per officer (workload), average time-to-decision.
+- **Outstanding exposure** = Σ `ClaimedAmount` of claims in `Submitted` + `UnderReview`: the reserve-style figure for claims not yet decided.
+- **Approved liability** = Σ `ApprovedAmount` of `Approved` claims (not yet settled; settlement is out of scope).
+- Grouped **by market/currency**. No FX conversion: summing SGD with AUD would be wrong, so we don't.
+- Also: counts by status, open claims per officer (workload), unassigned claims, staff awaiting a role, average time-to-decision.
 - Computed with SQL aggregates on read. At scale this becomes a read model projected from `claims.events`.
 
 ## 6. Authentication & Authorization
 
-| | Claimant | Staff |
+**Azure AD authenticates staff; our app authorizes everyone (RBAC).** Organisations often don't have a clean role mapping in Azure AD, so roles and permissions live in our DB where the mapping is explicit.
+
+### Authentication
+| | Claimant (`Local`) | Staff (`AzureAd`) |
 |---|---|---|
-| Identity provider | Our API (email + password) | Azure AD / Entra ID |
-| Token | JWT signed by the API | Entra access token (validated via `Microsoft.Identity.Web`) |
-| Roles | `Claimant` | Entra app roles `Claims.Officer`, `Claims.Manager` |
-| Angular | Login form | MSAL redirect |
+| Sign-up | `POST /api/auth/register` | None. IT creates them in Azure AD; our `users` row is created on first login |
+| Who checks the password | Our API (`PasswordHash`) | Microsoft (we never see it; MFA per their policy) |
+| Token | JWT signed by our API (`iss = claims-api`, `sub = users.Id`, 1h) | Azure AD token (`oid`, name, email), validated via `Microsoft.Identity.Web` |
+| Angular | Login form | MSAL redirect; silent token refresh |
 
-Two JWT bearer schemes; a policy scheme selects by token issuer. Authorization policies: `ClaimantOnly`, `StaffOnly`, `ManagerOnly`. Claimants can only read their own claims (enforced in the query, not just the route).
+- **Which validator:** a policy scheme reads the token's `iss` (without trusting it) and forwards to `LocalJwt` or `AzureAd`. That validator then checks signature, expiry, audience (and tenant).
+- **Which user:**
+  - `LocalJwt`: `users.Id = sub`.
+  - `AzureAd`: `users.ExternalSubjectId = oid`. Refresh name/email on each login.
 
-**Local dev:** no Entra tenant is assumed, so in `Development` only a `POST /api/dev/staff-token` endpoint issues a staff token with the same claim shape (oid, name, roles). It is not mapped outside Development.
+### Flows
+1. **Claimant registration:** validate → hash password → one tx: `users` (Local) + `claimant_profiles` + `user_roles(Claimant)` → return our JWT (logged in straight away). Duplicate `(Local, email)` → 409.
+2. **Claimant login:** look up by `(Local, email)` → verify hash → JWT. Unknown email and wrong password both return the same 401 "Invalid email or password".
+3. **Staff first login:** Microsoft sign-in → `GET /api/me` → not found by `oid` → one tx: `users` (AzureAd, from token claims) + empty `staff_profiles`, **no roles** → `permissions: []` → Angular shows "Access pending". If the email/oid is in the bootstrap-manager config, `Manager` is granted instead (solves the first-manager problem).
+4. **Manager grants a role:** `PUT /api/manager/staff/{id}` with `{ roles, employeeId, department }`. Checks: target is `AzureAd`, roles are staff roles. One tx: replace `user_roles` (with `AssignedById`) + update `staff_profiles`.
+
+### Authorization (every request)
+```
+token → validator by iss → valid? (else 401) → resolve user → load permissions from DB
+      → endpoint requires a permission? (else 403) → domain check, e.g. assigned officer (else 403)
+```
+- Permissions are loaded per request (`user_roles → role_permissions`) by an `IClaimsTransformation` and added to the `ClaimsPrincipal`. **Not cached:** a single indexed join; role changes take effect immediately. See §10 for the scaling design.
+- Permissions are **not** put in our JWT: they would go stale until the token expires.
+- Endpoints check **permissions, never role names** (`.RequirePermission("claims.decide-any")`), via a permission-based authorization policy provider.
+- Resource rules ("only your assigned claim") are checked in the domain (`Claim.Approve` / `Reject`).
+- Claimants only ever query their own claims (filter in the query, not just the route).
+
+### Frontend
+- `GET /api/me` returns `{ user, permissions }`. **Permissions, not routes.** Angular owns its routes, each declaring the permission it needs (`data: { permission: 'overview.view' }`), checked by a route guard.
+- **401** (not logged in / expired) → login page. **403** (logged in, lacks permission) → "Access denied" page. A staff member with no role → "Access pending" page.
+- An HTTP interceptor handles 401/403 from any API call (e.g. a role removed mid-session).
+- Guards only control what's shown. **The backend is the authority.**
+
+### Local dev
+No Azure AD tenant is assumed. In `Development` only, `POST /api/dev/staff-token` issues a token shaped like Azure AD's (oid, name, email; no roles, since roles come from our DB). Not mapped outside Development.
+
+### Deliberate shortcuts
+| Shortcut | Production version |
+|---|---|
+| Claimant token 1h, no refresh token | Refresh token in httpOnly cookie, rotated |
+| No email verification | Verify before activation |
+| No rate limiting / lockout on login | ASP.NET rate limiter + lockout after N failures |
+| Duplicate registration returns 409 (reveals the email exists) | Always "check your email" |
 
 ## 7. API surface (v1)
 
-| Method | Route | Who |
+| Method | Route | Permission |
 |---|---|---|
 | POST | `/api/auth/register` | anonymous |
 | POST | `/api/auth/login` | anonymous |
-| POST | `/api/claims` | Claimant |
-| GET | `/api/claims` · `/api/claims/{id}` | Claimant (own only, detail includes timeline) |
-| GET | `/api/notifications` | Claimant |
-| GET | `/api/staff/claims?status=&assignedToMe=` | Staff |
-| GET | `/api/staff/claims/{id}` | Staff |
-| POST | `/api/staff/claims/{id}/approve` · `/reject` | Assigned officer / any Manager |
-| GET | `/api/manager/overview` | Manager |
+| GET | `/api/me` | any authenticated user (returns permissions) |
+| POST | `/api/claims` | `claims.submit` |
+| GET | `/api/claims` · `/api/claims/{id}` | `claims.view-own` (own only; detail includes timeline) |
+| GET | `/api/notifications` | `notifications.view-own` |
+| GET | `/api/staff/claims?status=&assignedToMe=` | `claims.view-all` |
+| GET | `/api/staff/claims/{id}` | `claims.view-all` |
+| POST | `/api/staff/claims/{id}/approve` · `/reject` | `claims.decide-assigned` or `claims.decide-any` (+ domain check) |
+| GET | `/api/manager/overview` | `overview.view` |
+| GET | `/api/manager/staff` | `staff.manage` (includes staff awaiting a role) |
+| PUT | `/api/manager/staff/{id}` | `staff.manage` (roles + staff profile) |
+| POST | `/api/dev/staff-token` | Development only |
 
-Errors as RFC 7807 `ProblemDetails`; invalid transitions → 409, validation → 400.
+Errors as RFC 7807 `ProblemDetails`: validation → 400, unauthenticated → 401, missing permission → 403, invalid transition / concurrency → 409.
 
 ## 8. Solution layout
 
 ```
 backend/
   ClaimsPlatform.slnx
-  src/Claims.Domain          entities, enums, state machine, domain events — no dependencies
+  src/Claims.Domain          entities, enums, state machine, domain events (no dependencies)
   src/Claims.Infrastructure  EF Core (Postgres), outbox, Kafka producer/consumer
   src/Claims.Api             endpoints, auth, DI, background services
   tests/Claims.Domain.Tests  state machine unit tests
@@ -293,20 +394,34 @@ docs/                        this file, AI_JOURNAL.md
 
 No separate "Application" layer / MediatR: endpoints call the aggregate and `DbContext` directly. At this size the extra layer is ceremony; it's an easy refactor if handlers grow.
 
-## 9. Open questions / assumptions to confirm
-1. **Markets:** six countries (decided). The specific countries aren't given; placeholder codes SG, HK, MY, TH, ID, AU.
-2. **Managers** can approve/reject any claim, not just oversee (decided).
-3. **Assignment:** automatic, least-loaded, market ignored, triggered by a Kafka consumer (decided). See §4.
-4. **No officer available at assignment time:** the assigner consumer pauses until an officer exists (decided). See §4.
+## 9. Decisions log (formerly open questions)
+1. **Markets:** six countries. The specific countries aren't given; placeholder codes SG, HK, MY, TH, ID, AU.
+2. **Managers** can approve/reject any claim, not just oversee.
+3. **Assignment:** automatic, least-loaded, market ignored, triggered by a Kafka consumer. See §4.
+4. **No officer available at assignment time:** the assigner consumer pauses until an officer exists. See §4.
+5. **Roles live in our DB (RBAC), not Azure AD.** Azure AD authenticates only. See §6.
+6. **Staff profile details** (employee id, department) are entered by the manager when granting a role.
+7. **No permission cache** for now. See §10.
 
 ## 10. Future enhancements
 - **Split background workers out of the API process** into a `Claims.Worker` service, so a worker crash can't take the API down and each scales independently (see §2).
-- **Market-aware assignment:** route claims only to officers of the claim's country. Market would come from Entra (group or user attribute in the token).
+- **Market-aware assignment:** route claims only to officers of the claim's country. The officer's market would be a field on `staff_profiles`.
   - **Caveat:** this breaks the pause/resume approach. Partitions are keyed by claim id, so HK and SG claims share partitions; pausing for a missing HK officer would block SG claims queued behind it.
   - Switch to a **DB backlog** instead:
     - assign on `ClaimSubmitted` with a market-filtered officer query
     - if no officer matches, commit the offset and leave the claim unassigned (`Submitted`, no officer)
     - a periodic sweep (~1 min) re-runs the same query for unassigned claims
   - No extra event type is needed. (An `OfficerOnboarded` event would only make the retry faster than the sweep.)
-
 - **Manager reassignment** of a claim to another officer.
+- **Staff profile from Azure AD** (optional token claims or Microsoft Graph) instead of manual entry.
+- **Admin UI for the role → permission mapping** (currently seeded via migrations).
+- **Permission cache (scaling).** Redis cache-aside: read Redis, on a miss read the DB and write Redis.
+  - **Why not in-memory:** each API instance has its own copy, so a role revocation only clears one instance.
+  - **Why not "no expiry":** a missed invalidation becomes permanent.
+  - **The race:** a reader can write stale permissions back after the manager's delete. Options:
+    1. **Readers `SET NX`, manager overwrites with `SET` after commit** (preferred: no locks).
+    2. Postgres row locks: readers `SELECT … FOR SHARE` on the `users` row held through their Redis write; the manager takes `FOR UPDATE`. Correct, but every cache miss holds a DB lock across a Redis call.
+    3. A Redis distributed lock (`SET lock NX PX` + token-checked release). The lock can expire while a stalled holder is still working; it also makes Redis a dependency for role changes.
+  - Redis is never written inside the Postgres transaction (dual-write again); invalidation happens after commit.
+  - A TTL (5–15 min) stays as a safety net in every option.
+- **Multiple Azure AD tenants** (one per country): add `users.TenantId` and make `(TenantId, ExternalSubjectId)` unique.
