@@ -14,8 +14,8 @@
 
 **Out of scope (named so the cut is explicit; candidates for "more time"):**
 - "Request more information" loop (adds `InfoRequested` state + claimant document upload)
-- Settlement / payment after approval, partial approvals with negotiation
-- Policy validation against a policy admin system (policy number is captured, not verified)
+- Settlement / payment after approval; negotiating the amount with the claimant (partial approval itself **is** in scope)
+- Policies: no policy number is captured or validated (needs the policy administration system: policy exists, active on incident date, covers the claim type, claimant is the policyholder)
 - Document/photo uploads, fraud scoring, FX conversion across markets
 - Email/SMS delivery (notifications are in-app only)
 - Admin UI for editing the role → permission mapping (it's seeded; see §6)
@@ -42,7 +42,7 @@
  │   │  Kafka  │ ──────────► ClaimSubmitted → assign least-loaded officer   │
  │   │         │                                                            │
  │   │         │ ──────────► NotificationProjector (BackgroundService)      │
- │   └─────────┘             writes Notification rows for the claimant      │
+ │   └─────────┘             writes Notification rows (claimants + staff)   │
  └───────────────────────────────┬──────────────────────────────────────────┘
                                  ▼
                              PostgreSQL
@@ -74,7 +74,7 @@ This is a deliberate shortcut, not the target design:
 | Grant staff roles | REST | Manager action, immediate result |
 | Read queues, claim detail, overview | REST | Queries |
 | **Officer assignment** | **Kafka** (`ClaimAssigner` consumes `ClaimSubmitted`) | Nobody is waiting on it; keeps submission fast; this is the system's "async claims processing" step |
-| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: assignment and claimant notifications today; email/SMS, payments, fraud checks, BI tomorrow. Added as new consumers without changing the claims service |
+| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: assignment and user notifications today; email/SMS, payments, fraud checks, BI tomorrow. Added as new consumers without changing the claims service |
 
 **Transactional outbox:** a state change and its event are written in the *same* DB transaction; a background publisher ships outbox rows to Kafka. This avoids the dual-write problem (DB committed but Kafka publish failed, or vice-versa). Delivery is at-least-once, so consumers are idempotent (dedupe on event id).
 
@@ -120,7 +120,7 @@ Envelope on every message: `eventId` (= outbox row id, used for dedupe), `type`,
 |---|---|---|---|
 | `OutboxPublisher` | **Only producer** | — | Unpublished outbox rows → `claims.events` |
 | `ClaimAssigner` | Consumer | `claims-assigner` | `ClaimSubmitted` → claim update + `ClaimAssigned` outbox row |
-| `NotificationProjector` | Consumer | `claims-notifications` | `ClaimAssigned` / `ClaimApproved` / `ClaimRejected` → `Notification` rows |
+| `NotificationProjector` | Consumer | `claims-notifications` | `ClaimAssigned` → claimant + assigned officer; `ClaimApproved` / `ClaimRejected` → claimant. Writes `Notification` rows |
 
 Nothing writes to Kafka directly, consumers included: every event goes through the outbox. Each consumer group receives every message and acts only on the types it handles.
 
@@ -132,24 +132,107 @@ Nothing writes to Kafka directly, consumers included: every event goes through t
 |---|---|
 | Publisher crashes after the ack, before setting `PublishedAt` | Consumers dedupe by `eventId` |
 | Producer network retry | Idempotent producer: broker drops it |
-| Consumer crashes after its DB write, before committing the offset | `ClaimAssigner`: claim no longer `Submitted`, so skip. `NotificationProjector`: unique `SourceEventId` |
+| Consumer crashes after its DB write, before committing the offset | `ClaimAssigner`: claim no longer `Submitted`, so skip. `NotificationProjector`: unique `(SourceEventId, UserId)` |
 
 ### Frontend ↔ backend contract
 Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.json`) and the Angular client/types are generated from that document. No hand-written DTOs on the frontend.
 
 ## 3. Core Entities
 
+```mermaid
+erDiagram
+    users ||--o{ user_roles : "has"
+    roles ||--o{ user_roles : "granted via"
+    roles ||--o{ role_permissions : "grants"
+    permissions ||--o{ role_permissions : "granted via"
+
+    users ||--o{ claims : "submits (claimant)"
+    users |o--o{ claims : "assigned (officer)"
+    users |o--o{ claims : "decides (officer/manager)"
+    claims ||--o{ claim_status_changes : "history"
+
+    users ||--o{ notifications : "receives"
+    claims ||--o{ notifications : "about"
+
+    users {
+        uuid id PK
+        int identity_provider "Local | AzureAd"
+        string email "UK with identity_provider"
+        string display_name
+        string phone_number "nullable"
+        string password_hash "nullable, Local only"
+        string external_subject_id "nullable, UK, AzureAd oid"
+        timestamptz created_at
+        timestamptz last_seen_at
+    }
+    roles {
+        int id PK
+        string name UK "Claimant | Officer | Manager"
+    }
+    permissions {
+        int id PK
+        string name UK "e.g. claims.decide-any"
+    }
+    user_roles {
+        uuid user_id PK,FK
+        int role_id PK,FK
+        uuid assigned_by_id FK "nullable"
+        timestamptz assigned_at
+    }
+    role_permissions {
+        int role_id PK,FK
+        int permission_id PK,FK
+    }
+    claims {
+        uuid id PK
+        string claim_number UK "from claim_number_seq"
+        uuid claimant_id FK
+        int market
+        int type "Motor | Property"
+        date incident_date
+        string incident_description
+        decimal claimed_amount
+        string currency
+        int status "Submitted | UnderReview | Approved | Rejected"
+        uuid assigned_officer_id FK "nullable"
+        timestamptz assigned_at "nullable"
+        decimal approved_amount "nullable"
+        string decision_reason "nullable"
+        uuid decided_by_id FK "nullable"
+        timestamptz submitted_at "indexed"
+        timestamptz decided_at "nullable"
+        xid xmin "concurrency (system column)"
+    }
+    claim_status_changes {
+        uuid id PK
+        uuid claim_id FK
+        int from_status "nullable"
+        int to_status
+        int actor_type "Claimant | Staff | System"
+        uuid actor_id "nullable"
+        string note "nullable"
+        timestamptz occurred_at
+    }
+    notifications {
+        uuid id PK
+        uuid user_id FK
+        uuid claim_id FK
+        string message
+        uuid source_event_id "UK with user_id"
+        timestamptz created_at
+        timestamptz read_at "nullable"
+    }
+    outbox_messages {
+        uuid id PK "= event id"
+        string type
+        uuid key "claim id"
+        jsonb payload
+        timestamptz occurred_at
+        timestamptz published_at "nullable"
+    }
 ```
-users ── * user_roles * ── roles ── * role_permissions * ── permissions
 
-users (claimant) 1 ── * claims * ── 0..1 users (assigned officer)
-                          │      * ── 0..1 users (decided by)
-                          └── * claim_status_changes
-
-users (claimant) 1 ── * notifications * ── 1 claims
-
-outbox_messages   (infrastructure, no FKs)
-```
+`outbox_messages` has no relationships: it's infrastructure, and its `id` reaches `notifications.source_event_id` only as a value inside the Kafka message.
 
 ### Identity & access
 
@@ -183,7 +266,7 @@ Why one table: roles attach to one place, and a claim's claimant, assigned offic
 |---|---|---|---|
 | `claims.submit` | ✅ | | |
 | `claims.view-own` | ✅ | | |
-| `notifications.view-own` | ✅ | | |
+| `notifications.view-own` | ✅ | ✅ | ✅ |
 | `claims.view-all` | | ✅ | ✅ |
 | `claims.decide-assigned` | | ✅ | ✅ |
 | `claims.decide-any` | | | ✅ |
@@ -201,23 +284,27 @@ Role rules (enforced in the domain):
 | Field | Type | Notes |
 |---|---|---|
 | Id | Guid | |
-| ClaimNumber | string | e.g. `SG-MTR-2026-000123`: market, type, year, global Postgres sequence |
+| ClaimNumber | string | e.g. `SG-MTR-2026-000123`, unique index. Market, type, year + `nextval('claim_number_seq')`: one global sequence (unique, never blocks; numbers may have gaps and aren't consecutive per market). Formatted by the domain |
 | ClaimantId | Guid | FK → users |
-| PolicyNumber | string | captured, not verified (out of scope) |
 | Market | enum | six countries; placeholder codes SG, HK, MY, TH, ID, AU |
 | Type | enum | Motor, Property |
 | IncidentDate | DateOnly | must not be in the future |
 | IncidentDescription | string | |
 | ClaimedAmount | decimal(18,2) | > 0 |
-| Currency | string(3) | ISO-4217, **derived from Market** (not user input) |
+| Currency | string(3) | ISO-4217, **derived from Market** (not user input); stored for simple reads and to preserve the currency at submission |
 | Status | enum | `Submitted \| UnderReview \| Approved \| Rejected` |
 | AssignedOfficerId | Guid? | FK → users |
 | AssignedAt | DateTimeOffset? | tie-break for least-loaded assignment; workload metrics |
-| ApprovedAmount | decimal? | set on approval, ≤ ClaimedAmount |
+| ApprovedAmount | decimal? | set on approval; **partial approval allowed**: 0 < amount ≤ ClaimedAmount |
 | DecisionReason | string? | mandatory on rejection |
 | DecidedById | Guid? | FK → users: the officer **or manager** who decided |
-| SubmittedAt, DecidedAt | DateTimeOffset / ? | DecidedAt drives "time to decision" |
+| SubmittedAt | DateTimeOffset | indexed: sort key for staff work lists (oldest first), claim age |
+| DecidedAt | DateTimeOffset? | time to decision = DecidedAt − SubmittedAt |
 | Version | `xmin` | optimistic concurrency |
+
+**Current state vs history:** `claims` holds the current state, *including* the latest assignment and decision (`AssignedAt`, `DecidedById`, `DecidedAt`, `DecisionReason`), even though `claim_status_changes` also records them. This is deliberate denormalisation:
+- reads (detail, work lists, overview) never have to search the history, which grows once loops like "request more information" exist
+- the two can't drift, because the same `Claim` method writes both in one transaction and the setters are private
 
 State changes only through methods on `Claim`. Each method checks the rules, updates fields, appends a status change and records a domain event (which becomes an outbox row on save):
 
@@ -240,12 +327,12 @@ public void Reject(Decider decider, string reason, TimeProvider clock);         
 | Note | string? |
 | OccurredAt | DateTimeOffset |
 
-#### notifications  *(written only by the Kafka consumer)*
+#### notifications  *(read model for all users: written only by `NotificationProjector`, read by the API)*
 | Field | Type |
 |---|---|
-| Id, ClaimantId, ClaimId | Guid |
+| Id, UserId (recipient: any user), ClaimId | Guid |
 | Message | string |
-| SourceEventId | Guid: unique, makes the consumer idempotent |
+| SourceEventId | Guid: the event's id (= `OutboxMessage.Id`, carried as `eventId`). Not a FK. Unique with `UserId`: one notification per event per recipient |
 | CreatedAt, ReadAt? | DateTimeOffset |
 
 #### outbox_messages  *(infrastructure, not domain)*
@@ -350,7 +437,8 @@ No Azure AD tenant is assumed. In `Development` only, `POST /api/dev/staff-token
 | GET | `/api/me` | any authenticated user (returns permissions) |
 | POST | `/api/claims` | `claims.submit` |
 | GET | `/api/claims` · `/api/claims/{id}` | `claims.view-own` (own only; detail includes timeline) |
-| GET | `/api/notifications` | `notifications.view-own` |
+| GET | `/api/notifications` | `notifications.view-own` (own only, newest first) |
+| POST | `/api/notifications/{id}/read` | `notifications.view-own` (own only; sets `ReadAt`) |
 | GET | `/api/staff/claims?status=&assignedToMe=` | `claims.view-all` |
 | GET | `/api/staff/claims/{id}` | `claims.view-all` |
 | POST | `/api/staff/claims/{id}/approve` · `/reject` | `claims.decide-assigned` or `claims.decide-any` (+ domain check) |

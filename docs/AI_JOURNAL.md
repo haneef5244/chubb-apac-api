@@ -167,3 +167,39 @@ Points the AI raised along the way:
 
 **AI also corrected itself:** caching was premature. The permission lookup is a ~1ms indexed join.
 **Decision:** No cache for now; permissions are read from the DB per request (immediate revocation). The Redis design and its three race fixes are documented as the scaling plan (ARCHITECTURE §10).
+
+### 18. Entities first, then a column-by-column review of `claims`
+**Directed:** Build the entity classes (shape only) before any behaviour, and review them.
+**AI did:** Entity classes with private setters (changes only via future methods), read-only collections, users referenced by id, enums starting at 1. `OutboxMessage` placed in Infrastructure. Builds clean.
+
+**I challenged:** Why so many columns on `claims`?
+- **AI proposed cutting** `AssignedAt`, `DecidedById`, `DecidedAt` and `DecisionReason`, because they duplicate the status-change timeline.
+- **Overrode: kept them.** The timeline accumulates history per claim; reading the current decision from `claims` is simpler and cheaper.
+  - AI agreed: they can't drift, since the same `Claim` method writes both in one transaction with private setters.
+  - Documented as deliberate denormalisation (`claims` = current state, `claim_status_changes` = history).
+- **PolicyNumber: dropped.**
+  - Asked where it comes from: the customer's policy, held in Chubb's policy administration system, which we don't have.
+  - Unverified free text adds little. Policy validation stays out of scope.
+- **ClaimNumber: kept, auto-generated.**
+  - **One global custom Postgres sequence** (`claim_number_seq`), not one per market.
+  - Unique, never blocks, gaps acceptable.
+  - A per-market yearly counter table would lock per submission; only needed if gap-free numbering were a regulatory requirement.
+  - The domain formats `SG-MTR-2026-000123`; unique index as a safety net.
+- **Currency: kept** even though it's derivable from Market (simple reads; preserves the currency at submission).
+- **ApprovedAmount: partial approvals allowed** (0 < amount ≤ claimed).
+- **SubmittedAt:** clarified it's mainly the sort key for staff work lists (oldest first), plus claim age and time to decision.
+
+### 19. Notifications for all users
+**I asked:** Why only claimants? Make notifications work for every user.
+**Changes:**
+- `ClaimantId` → `UserId`.
+- Officers are now notified on `ClaimAssigned` ("new claim assigned to you").
+- `notifications.view-own` granted to all roles.
+- Since one event can now notify several people, uniqueness is `(SourceEventId, UserId)` instead of `SourceEventId` alone.
+
+**Clarified:**
+- `SourceEventId` is the outbox row's id carried in the Kafka message. It's not a FK (outbox rows are cleaned up) and isn't Kafka's offset (a re-publish gets a new offset).
+- Mark-as-read is a POST (it changes data), not a GET.
+- Email/SMS stay out of scope (would be another consumer).
+
+**Feedback to the AI:** The explanations were overcomplicating simple things; keep answers short.
