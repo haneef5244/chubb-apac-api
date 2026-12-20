@@ -203,3 +203,14 @@ Points the AI raised along the way:
 - Email/SMS stay out of scope (would be another consumer).
 
 **Feedback to the AI:** The explanations were overcomplicating simple things; keep answers short.
+
+### 20. EF Core mapping + first migration
+**Asked:** What EF Core mapping is (with an example), and why not just use migrations?
+**Clarified:** The migration is generated *from* the mapping. Hand-written SQL migrations (DbUp/Flyway) would still need the mapping for EF to query, so we use EF migrations.
+**AI did:**
+- One configuration class per table, with snake_case naming (`EFCore.NamingConventions`).
+- A check constraint ties credentials to the provider.
+- `claim_number_seq`, and `xmin` for concurrency.
+- Indexes chosen for the actual queries: work lists, least-loaded count, my notifications, and a partial index on unpublished outbox rows.
+- Roles, permissions and the role → permission map seeded via `HasData`.
+- `InitialCreate` applied to the Postgres container and verified with psql.

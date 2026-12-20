@@ -13,7 +13,9 @@ public static class DependencyInjection
         var connectionString = configuration.GetConnectionString("Claims")
             ?? throw new InvalidOperationException("Connection string 'Claims' is not configured.");
 
-        services.AddDbContext<ClaimsDbContext>(options => options.UseNpgsql(connectionString));
+        services.AddDbContext<ClaimsDbContext>(options => options
+            .UseNpgsql(connectionString)
+            .UseSnakeCaseNamingConvention()); // ClaimNumber → claim_number
 
         services.Configure<KafkaOptions>(configuration.GetSection(KafkaOptions.SectionName));
 
