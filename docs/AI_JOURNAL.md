@@ -136,14 +136,14 @@ Points the AI raised along the way:
 ### 16. Designed RBAC: users, roles, permissions, enforcement
 **I set the structure:** users table, roles table, role → access mapping, and how access is validated.
 **Decisions:**
-- **One `users` table + `claimant_profiles` / `staff_profiles` (1:1).** I asked what happens when claimants and staff need different details; profile tables answer that without nullable sprawl. The AI reversed its earlier "separate Claimant/StaffMember tables" suggestion: with RBAC, roles need one table to attach to.
+- **One `users` table + 1:1 profile tables per user type.** I asked what happens when claimants and staff need different details; profile tables answer that without nullable sprawl. Only `claimant_profiles` exists for now (see below). The AI reversed its earlier "separate Claimant/StaffMember tables" suggestion: with RBAC, roles need one table to attach to.
 - **`IdentityProvider` (`Local` / `AzureAd`)** says how a user logs in. We don't store the token issuer; it's config.
   - Tokens are routed to the right validator by `iss`, then fully validated.
   - Azure AD users are matched by `oid`, never by email (account-takeover risk). Email is unique per provider.
 - **Flat roles** (`Claimant`, `Officer`, `Manager`): no hierarchy table; Manager gets Officer's permissions explicitly.
 - **Permissions are actions, not pages.** `/api/me` returns permissions; Angular maps its own routes to permissions. 401 → login, 403 → access denied, no role → access pending.
 - **Role → permission mapping seeded via migration** (reviewed in code); an admin UI is out of scope.
-- **Staff profile details** aren't in a standard Azure AD token, so the manager fills them in when granting a role.
+- **Staff profile details:** AI proposed a `staff_profiles` table (employee id, department) filled in by the manager when granting a role. **I cut it:** we don't store staff details for now, so no `staff_profiles` table. Added to future enhancements.
 
 ### 17. Permission caching: explored, then deferred
 **AI first proposed:** In-memory cache, 60s TTL.

@@ -141,7 +141,6 @@ Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.
 
 ```
 users ─┬─ 0..1 claimant_profiles
-       ├─ 0..1 staff_profiles
        └─ *  user_roles * ── roles ── * role_permissions * ── permissions
 
 users (claimant) 1 ── * claims * ── 0..1 users (assigned officer)
@@ -180,14 +179,7 @@ Why one table: roles attach to one place, and a claim's claimant, assigned offic
 | DateOfBirth | DateOnly |
 | Address | string |
 
-#### staff_profiles  *(1:1 with users; staff-specific details)*
-| Field | Type | Notes |
-|---|---|---|
-| UserId | Guid (PK + FK) | |
-| EmployeeId | string? | filled in by the manager when granting a role (not in a standard Azure AD token) |
-| Department | string? | same |
-
-Created **empty** on a staff member's first login. Pulling these from Azure AD (optional token claims or Microsoft Graph) is a future enhancement.
+**No `staff_profiles` table for now:** no staff-specific details are stored beyond `users` (name and email from the Azure AD token). The table gets added when staff details are needed (e.g. employee id, department, market). See §10.
 
 #### roles, permissions, role_permissions, user_roles  *(RBAC)*
 - `roles`: Id, Name (`Claimant`, `Officer`, `Manager`). **Flat**: no hierarchy; Manager is granted Officer's permissions explicitly.
@@ -326,8 +318,8 @@ Rules enforced inside `Claim` (not in endpoints), so they are unit-testable:
 ### Flows
 1. **Claimant registration:** validate → hash password → one tx: `users` (Local) + `claimant_profiles` + `user_roles(Claimant)` → return our JWT (logged in straight away). Duplicate `(Local, email)` → 409.
 2. **Claimant login:** look up by `(Local, email)` → verify hash → JWT. Unknown email and wrong password both return the same 401 "Invalid email or password".
-3. **Staff first login:** Microsoft sign-in → `GET /api/me` → not found by `oid` → one tx: `users` (AzureAd, from token claims) + empty `staff_profiles`, **no roles** → `permissions: []` → Angular shows "Access pending". If the email/oid is in the bootstrap-manager config, `Manager` is granted instead (solves the first-manager problem).
-4. **Manager grants a role:** `PUT /api/manager/staff/{id}` with `{ roles, employeeId, department }`. Checks: target is `AzureAd`, roles are staff roles. One tx: replace `user_roles` (with `AssignedById`) + update `staff_profiles`.
+3. **Staff first login:** Microsoft sign-in → `GET /api/me` → not found by `oid` → insert `users` (AzureAd, from token claims), **no roles** → `permissions: []` → Angular shows "Access pending". If the email/oid is in the bootstrap-manager config, `Manager` is granted instead (solves the first-manager problem).
+4. **Manager grants a role:** `PUT /api/manager/staff/{id}/roles` with `{ roles }`. Checks: target is `AzureAd`, roles are staff roles. Replaces `user_roles` (recording `AssignedById`).
 
 ### Authorization (every request)
 ```
@@ -372,7 +364,7 @@ No Azure AD tenant is assumed. In `Development` only, `POST /api/dev/staff-token
 | POST | `/api/staff/claims/{id}/approve` · `/reject` | `claims.decide-assigned` or `claims.decide-any` (+ domain check) |
 | GET | `/api/manager/overview` | `overview.view` |
 | GET | `/api/manager/staff` | `staff.manage` (includes staff awaiting a role) |
-| PUT | `/api/manager/staff/{id}` | `staff.manage` (roles + staff profile) |
+| PUT | `/api/manager/staff/{id}/roles` | `staff.manage` |
 | POST | `/api/dev/staff-token` | Development only |
 
 Errors as RFC 7807 `ProblemDetails`: validation → 400, unauthenticated → 401, missing permission → 403, invalid transition / concurrency → 409.
@@ -400,12 +392,12 @@ No separate "Application" layer / MediatR: endpoints call the aggregate and `DbC
 3. **Assignment:** automatic, least-loaded, market ignored, triggered by a Kafka consumer. See §4.
 4. **No officer available at assignment time:** the assigner consumer pauses until an officer exists. See §4.
 5. **Roles live in our DB (RBAC), not Azure AD.** Azure AD authenticates only. See §6.
-6. **Staff profile details** (employee id, department) are entered by the manager when granting a role.
+6. **No staff profile details stored** for now (no employee id / department); no `staff_profiles` table.
 7. **No permission cache** for now. See §10.
 
 ## 10. Future enhancements
 - **Split background workers out of the API process** into a `Claims.Worker` service, so a worker crash can't take the API down and each scales independently (see §2).
-- **Market-aware assignment:** route claims only to officers of the claim's country. The officer's market would be a field on `staff_profiles`.
+- **Market-aware assignment:** route claims only to officers of the claim's country. The officer's market would be a field on a new `staff_profiles` table.
   - **Caveat:** this breaks the pause/resume approach. Partitions are keyed by claim id, so HK and SG claims share partitions; pausing for a missing HK officer would block SG claims queued behind it.
   - Switch to a **DB backlog** instead:
     - assign on `ClaimSubmitted` with a market-filtered officer query
@@ -413,7 +405,7 @@ No separate "Application" layer / MediatR: endpoints call the aggregate and `DbC
     - a periodic sweep (~1 min) re-runs the same query for unassigned claims
   - No extra event type is needed. (An `OfficerOnboarded` event would only make the retry faster than the sweep.)
 - **Manager reassignment** of a claim to another officer.
-- **Staff profile from Azure AD** (optional token claims or Microsoft Graph) instead of manual entry.
+- **Staff details** (employee id, department, market) in a 1:1 `staff_profiles` table. Sourced from Azure AD (optional token claims or Microsoft Graph), or entered by a manager when granting a role.
 - **Admin UI for the role → permission mapping** (currently seeded via migrations).
 - **Permission cache (scaling).** Redis cache-aside: read Redis, on a miss read the DB and write Redis.
   - **Why not in-memory:** each API instance has its own copy, so a role revocation only clears one instance.
