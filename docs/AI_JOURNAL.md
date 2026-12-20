@@ -214,3 +214,61 @@ Points the AI raised along the way:
 - Indexes chosen for the actual queries: work lists, least-loaded count, my notifications, and a partial index on unpublished outbox rows.
 - Roles, permissions and the role → permission map seeded via `HasData`.
 - `InitialCreate` applied to the Postgres container and verified with psql.
+
+### 21. Claim domain logic
+**AI built:**
+- `Claim.Submit` / `AssignTo` / `Approve` / `Reject`. Each checks its rules, updates fields, appends a timeline entry and raises a domain event.
+- Three exception types, mapped by the API later: validation → 400, forbidden → 403, invalid transition → 409.
+- `Decider` carries the caller's permission flags, so the domain never sees role names.
+
+23 unit tests cover:
+- claim number and currency per market
+- invalid amounts, future dates and missing reasons
+- the assigned-officer vs manager rule
+- partial approval
+- terminal states
+- the full timeline
+
+**Bug caught while designing:**
+- "Incident date not in the future" checked against UTC would reject valid claims: 07:30 in Singapore is still yesterday in UTC.
+- Fix: the rule uses the market's local date. A test pins it.
+
+**Changed from the doc:** `ClaimAssigned` carries `OfficerId`, not the officer's name (the domain doesn't know names). Every event carries ClaimNumber and ClaimantId, so consumers don't need lookups.
+
+### 22. Rules moved out of the entity: controller → service → repository
+**Asked:** Why is the logic inside `Claim`, an entity? Where would the endpoint get the claim number sequence and clock from? Doesn't this mean endpoints run SQL? Where did Chubb ask for controller–service–repository?
+
+**AI admitted:** The brief doesn't ask for any pattern; I had guessed.
+
+**Decided (user):**
+- Use controller → service → repository. It's cleaner and controllers never touch the database.
+- Keep Domain and Infrastructure as separate projects.
+- After the AI's critique of putting services in Api, put them in a new `Claims.Application` project instead (option A), so the Kafka workers can call the same services.
+
+**AI did:**
+- Entities are now plain data (public setters), in `Entities/`, `Enums/`, `Events/`, `Exceptions/`.
+- `ClaimService` holds all claim rules. Repositories, `IOutbox` and `IUnitOfWork` are interfaces in Application, implemented in Infrastructure.
+- `AssignAsync` returns `AlreadyAssigned` for redelivered events and `NoOfficerAvailable` instead of throwing, so the worker can pause.
+- Added `NotFoundException` (404) and `ConcurrencyConflictException` (409).
+- The 23 entity tests were ported to `ClaimService` with in-memory fakes (25 now).
+- Added 2 Postgres integration tests (throwaway DB): the full lifecycle writes claim, timeline and outbox rows together, and a stale write is rejected by `xmin`.
+- No migration needed: the schema didn't change.
+
+**Trade-off accepted:** With public setters, nothing stops other code from editing a claim directly. "Only `ClaimService` changes claims" is a convention, not compiler-enforced.
+
+**Pitfall avoided:** New timeline rows added to an already-loaded claim have client-generated ids. Without `ValueGeneratedNever()`, EF can treat them as existing rows and issue an UPDATE instead of an INSERT. Configured it, and the integration test confirms the insert.
+
+### 23. Stopping at the time cap
+**Decided (user):** Submit now. Time spent had passed the brief's 5-hour hard cap.
+
+**AI's view:** Agreed. Respecting the cap and being clear about what's missing is better than continuing.
+
+**Where the time went:**
+- Most of it went into design discussions: the outbox vs a DB callback and Kafka transactions, RBAC vs Azure AD roles, assignment, and the entity review.
+- Then the move from rules in the entity to controller → service → repository.
+- That design time means the core rules are tested and the architecture is documented, but the API endpoints, auth, Kafka workers and frontend are not built.
+
+**Status and next steps:** see the "Status" section in the README.
+
+**In hindsight:** Building a thin end-to-end slice earlier (submit → approve over REST) and then deepening the design would have left a usable app at the cap.
+

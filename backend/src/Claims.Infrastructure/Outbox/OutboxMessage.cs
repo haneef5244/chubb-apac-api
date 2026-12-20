@@ -7,21 +7,19 @@ namespace Claims.Infrastructure.Outbox;
 public sealed class OutboxMessage
 {
     /// <summary>Also the event's <c>eventId</c>: consumers dedupe on it.</summary>
-    public Guid Id { get; private set; }
+    public Guid Id { get; set; }
 
     /// <summary>Event type, e.g. "ClaimApproved".</summary>
-    public string Type { get; private set; } = null!;
+    public string Type { get; set; } = null!;
 
     /// <summary>Kafka message key (claim id): keeps one claim's events ordered on one partition.</summary>
-    public Guid Key { get; private set; }
+    public Guid Key { get; set; }
 
     /// <summary>Event body as JSON (jsonb).</summary>
-    public string Payload { get; private set; } = null!;
+    public string Payload { get; set; } = null!;
 
-    public DateTimeOffset OccurredAt { get; private set; }
+    public DateTimeOffset OccurredAt { get; set; }
 
     /// <summary>Null until the broker has acked the publish.</summary>
-    public DateTimeOffset? PublishedAt { get; private set; }
-
-    private OutboxMessage() { } // EF Core
+    public DateTimeOffset? PublishedAt { get; set; }
 }

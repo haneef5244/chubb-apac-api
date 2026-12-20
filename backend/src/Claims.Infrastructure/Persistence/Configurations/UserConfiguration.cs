@@ -1,4 +1,4 @@
-using Claims.Domain.Identity;
+using Claims.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -15,6 +15,7 @@ internal sealed class UserConfiguration : IEntityTypeConfiguration<User>
             "(identity_provider = 2 AND external_subject_id IS NOT NULL AND password_hash IS NULL)"));
 
         builder.HasKey(u => u.Id);
+        builder.Property(u => u.Id).ValueGeneratedNever();
 
         builder.Property(u => u.Email).HasMaxLength(320).IsRequired();
         builder.Property(u => u.DisplayName).HasMaxLength(200).IsRequired();
@@ -30,6 +31,5 @@ internal sealed class UserConfiguration : IEntityTypeConfiguration<User>
             .WithOne()
             .HasForeignKey(ur => ur.UserId)
             .OnDelete(DeleteBehavior.Cascade);
-        builder.Navigation(u => u.Roles).UsePropertyAccessMode(PropertyAccessMode.Field);
     }
 }

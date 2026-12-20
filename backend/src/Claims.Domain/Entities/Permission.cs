@@ -1,4 +1,4 @@
-namespace Claims.Domain.Identity;
+namespace Claims.Domain.Entities;
 
 /// <summary>An action a user may perform. Endpoints check permissions, never role names. Seeded via migration.</summary>
 public sealed class Permission
@@ -12,9 +12,7 @@ public sealed class Permission
     public const string OverviewView = "overview.view";
     public const string StaffManage = "staff.manage";
 
-    public int Id { get; private set; }
+    public int Id { get; set; }
 
-    public string Name { get; private set; } = null!;
-
-    private Permission() { } // EF Core
+    public string Name { get; set; } = null!;
 }

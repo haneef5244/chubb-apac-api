@@ -30,10 +30,10 @@
  └───────────────────────────────┬──────────────────────────────────────────┘
                                  │ REST / JSON  (OpenAPI contract)
  ┌───────────────────────────────▼──────────────────────────────────────────┐
- │ Claims.Api  (ASP.NET Core minimal APIs)                                  │
+ │ Claims.Api  (ASP.NET Core controllers)                                   │
  │   AuthN: 2 JWT schemes (local | Azure AD), selected by token issuer      │
  │   AuthZ: RBAC — permissions loaded from DB per request                   │
- │   Endpoints → Domain (state machine) → EF Core  ──┐                      │
+ │   Controller → ClaimService (rules) → repos/EF ──┐                       │
  │                                                    │ same DB transaction │
  │   OutboxPublisher (BackgroundService) ◄── outbox ◄─┘                     │
  │        │                                                                 │
@@ -49,7 +49,7 @@
 ```
 
 ### Why one service, not microservices
-- The domain is small and highly cohesive: every operation touches the `Claim` aggregate. Splitting it would mean distributed transactions or eventual consistency on the core write path for no benefit.
+- The domain is small and highly cohesive: every operation touches a claim. Splitting it would mean distributed transactions or eventual consistency on the core write path for no benefit.
 - 2–3 hour budget: a second service costs time on plumbing, not domain.
 - Boundaries are still drawn **in code** (Domain / Infrastructure / Api), and the Kafka consumers are already decoupled. Notifications or reporting could be extracted into their own service by moving a consumer, without touching the claims write path.
 
@@ -107,10 +107,12 @@ Alternatives considered and rejected (details in the AI journal):
 
 | Event | Produced when | Written (to outbox) by | Payload |
 |---|---|---|---|
-| `ClaimSubmitted` | Claimant submits | API `POST /api/claims` | ClaimNumber, ClaimantId, Market, Type, ClaimedAmount, Currency |
-| `ClaimAssigned` | Officer assigned | `ClaimAssigner` | OfficerId, OfficerName |
-| `ClaimApproved` | Officer/manager approves | API `/approve` | ApprovedAmount, DecidedBy |
-| `ClaimRejected` | Officer/manager rejects | API `/reject` | Reason, DecidedBy |
+| `ClaimSubmitted` | Claimant submits | API `POST /api/claims` | Market, Type, ClaimedAmount, Currency |
+| `ClaimAssigned` | Officer assigned | `ClaimAssigner` | OfficerId |
+| `ClaimApproved` | Officer/manager approves | API `/approve` | ApprovedAmount, Currency, DecidedById, Note |
+| `ClaimRejected` | Officer/manager rejects | API `/reject` | Reason, DecidedById |
+
+Every event also carries ClaimId, ClaimNumber and ClaimantId, so consumers (e.g. notifications) don't need to look the claim up.
 
 Envelope on every message: `eventId` (= outbox row id, used for dedupe), `type`, `claimId`, `occurredAt`, `payload`.
 
@@ -280,7 +282,7 @@ Role rules (enforced in the domain):
 
 ### Claims
 
-#### claims  *(the aggregate root: owns all state-transition rules)*
+#### claims  *(plain data; the rules live in `ClaimService`)*
 | Field | Type | Notes |
 |---|---|---|
 | Id | Guid | |
@@ -288,7 +290,7 @@ Role rules (enforced in the domain):
 | ClaimantId | Guid | FK → users |
 | Market | enum | six countries; placeholder codes SG, HK, MY, TH, ID, AU |
 | Type | enum | Motor, Property |
-| IncidentDate | DateOnly | must not be in the future |
+| IncidentDate | DateOnly | must not be in the future, judged by the **market's local date** (APAC is ahead of UTC) |
 | IncidentDescription | string | |
 | ClaimedAmount | decimal(18,2) | > 0 |
 | Currency | string(3) | ISO-4217, **derived from Market** (not user input); stored for simple reads and to preserve the currency at submission |
@@ -304,16 +306,20 @@ Role rules (enforced in the domain):
 
 **Current state vs history:** `claims` holds the current state, *including* the latest assignment and decision (`AssignedAt`, `DecidedById`, `DecidedAt`, `DecisionReason`), even though `claim_status_changes` also records them. This is deliberate denormalisation:
 - reads (detail, work lists, overview) never have to search the history, which grows once loops like "request more information" exist
-- the two can't drift, because the same `Claim` method writes both in one transaction and the setters are private
+- the two can't drift, because `ClaimService` writes both in one transaction. Entities have public setters, so the convention is: claims change only through `ClaimService`
 
-State changes only through methods on `Claim`. Each method checks the rules, updates fields, appends a status change and records a domain event (which becomes an outbox row on save):
+State changes only through `ClaimService` (Claims.Application). Every method follows the same steps: load → check rules → update fields + add a timeline entry → queue an event (`IOutbox`) → `IUnitOfWork.SaveChangesAsync` (one transaction: claim, timeline and outbox row commit together).
 
 ```csharp
-public static Claim Submit(Guid claimantId, SubmitClaimDetails details, TimeProvider clock);
-public void AssignTo(Guid officerId, TimeProvider clock);                                   // Submitted → UnderReview
-public void Approve(Decider decider, decimal amount, string? note, TimeProvider clock);    // → Approved
-public void Reject(Decider decider, string reason, TimeProvider clock);                    // → Rejected
-// Decider = (UserId, CanDecideAny): built from the caller's permissions
+Task<Claim> SubmitAsync(Guid claimantId, ClaimDetails details);                       // → Submitted
+Task<AssignmentResult> AssignAsync(Guid claimId);                                    // Submitted → UnderReview (ClaimAssigner)
+Task<Claim> ApproveAsync(Guid claimId, Decider decider, decimal amount, string? note); // UnderReview → Approved
+Task<Claim> RejectAsync(Guid claimId, Decider decider, string reason);                 // UnderReview → Rejected
+// claimantId comes from the login token. Decider = (UserId, CanDecideAny, CanDecideAssigned),
+// built from the caller's permissions. AssignAsync is idempotent (AlreadyAssigned) and returns
+// NoOfficerAvailable instead of throwing, so the worker can pause.
+// Errors: DomainValidationException → 400, DomainForbiddenException → 403, NotFoundException → 404,
+// InvalidStateTransitionException / ConcurrencyConflictException → 409
 ```
 
 #### claim_status_changes  *(append-only timeline: the claimant's "progress")*
@@ -451,20 +457,28 @@ Errors as RFC 7807 `ProblemDetails`: validation → 400, unauthenticated → 401
 
 ## 8. Solution layout
 
+Controller → service → repository. Dependencies point inwards: Api → Application → Domain; Infrastructure implements Application's interfaces.
+
 ```
 backend/
   ClaimsPlatform.slnx
-  src/Claims.Domain          entities, enums, state machine, domain events (no dependencies)
-  src/Claims.Infrastructure  EF Core (Postgres), outbox, Kafka producer/consumer
-  src/Claims.Api             endpoints, auth, DI, background services
-  tests/Claims.Domain.Tests  state machine unit tests
-  tests/Claims.Api.Tests     endpoint/integration tests
-frontend/                    Angular (later)
-docker-compose.yml           postgres + kafka (+ api)
-docs/                        this file, AI_JOURNAL.md
+  src/Claims.Domain            plain data: Entities/, Enums/, Events/ (Kafka payloads), Exceptions/. No dependencies
+  src/Claims.Application       Services/ (ClaimService: all claim rules), Interfaces/ (repositories, IOutbox, IUnitOfWork), Models/
+  src/Claims.Infrastructure    EF Core (Postgres) + migrations, Repositories/, outbox, UnitOfWork, Kafka workers
+  src/Claims.Api               controllers, DTOs, auth, exception → ProblemDetails mapping
+  tests/Claims.Application.Tests  ClaimService rules, with in-memory fake repositories
+  tests/Claims.Api.Tests          API tests; Postgres integration tests (run when CLAIMS_TEST_POSTGRES is set)
+frontend/                      Angular (later)
+docker-compose.yml             postgres + kafka (+ api)
+docs/                          this file, AI_JOURNAL.md
 ```
 
-No separate "Application" layer / MediatR: endpoints call the aggregate and `DbContext` directly. At this size the extra layer is ceremony; it's an easy refactor if handlers grow.
+Why services live in their own project (not in Api):
+- the Kafka workers call the same `ClaimService` (e.g. `AssignAsync`), so moving the workers to a separate `Claims.Worker` host later needs no code moves
+- rules are unit-tested without HTTP or a database
+- Domain can't accidentally depend on EF or ASP.NET
+
+Trade-off accepted: entities are plain data with public setters, so nothing *stops* other code from changing a claim directly. The convention (only `ClaimService` changes claims) is enforced by review, not the compiler.
 
 ## 9. Decisions log (formerly open questions)
 1. **Markets:** six countries. The specific countries aren't given; placeholder codes SG, HK, MY, TH, ID, AU.

@@ -5,8 +5,39 @@ Claimants report motor/property claims and track their progress; claims staff re
 - **Architecture & domain design:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **AI working journal:** [docs/AI_JOURNAL.md](docs/AI_JOURNAL.md)
 
+## Status (at submission)
+
+Work stopped at the brief's 5-hour cap. I put the time into design and the core claim logic; the API, the Kafka workers and the frontend are not built yet.
+
+**Done**
+- Architecture and domain design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Covers the REST-vs-Kafka split, the transactional outbox, RBAC with Azure AD for staff, the claim state machine, auto-assignment and liability exposure.
+- Database: 9 tables, EF Core mappings and migrations, roles and permissions seeded.
+- Claim rules in `ClaimService`:
+  - submit: validation, market-local incident date, claim number, currency
+  - auto-assign to the least-loaded officer
+  - approve, including partial approval, and reject
+  - who may decide: the assigned officer or a manager
+  - a timeline entry and an outbox event for every change, saved in one transaction
+- Tests: 25 unit tests for `ClaimService`, plus Postgres integration tests for the full lifecycle (claim + timeline + outbox rows together) and optimistic concurrency.
+- docker-compose with Postgres, Kafka and the API.
+
+**Not done yet**
+- REST endpoints for claims, auth and the overview. The API currently serves only `/health` and the OpenAPI document.
+- Authentication: local JWT for claimants, Azure AD for staff, and permission checks.
+- Kafka workers: the outbox publisher, the claim assigner and notifications. Events are written to `outbox_messages` but not yet published.
+- Applying migrations automatically on startup.
+- Angular frontend.
+
+**Next, in order**
+1. Controllers and DTOs, with exceptions mapped to `ProblemDetails` (400/403/404/409).
+2. Auth: claimant register/login with a local JWT, Azure AD validation for staff, `/api/me`, permission policies.
+3. Outbox publisher, then the claim assigner, so claims move to Under Review automatically.
+4. Notifications consumer and the manager overview (exposure by market).
+5. Angular: claimant and staff screens.
+6. Later: move the workers out of the API process into a `Claims.Worker` host (see ARCHITECTURE §2).
+
 ## Stack
-.NET 10 (ASP.NET Core minimal APIs, EF Core) · PostgreSQL 17 · Apache Kafka 4 (KRaft) · Angular (frontend, later)
+.NET 10 (ASP.NET Core, EF Core) · PostgreSQL 17 · Apache Kafka 4 (KRaft) · Angular (frontend, later)
 
 ## Run locally
 
@@ -75,13 +106,23 @@ dotnet test backend/ClaimsPlatform.slnx
 docker run --rm -v "$PWD":/work -w /work/backend mcr.microsoft.com/dotnet/sdk:10.0 dotnet test
 ```
 
+Postgres integration tests are skipped unless `CLAIMS_TEST_POSTGRES` is set. Each run creates a throwaway database from the migrations and drops it afterwards:
+```bash
+CLAIMS_TEST_POSTGRES="Host=localhost;Port=5432;Username=claims;Password=claims_dev" dotnet test backend/ClaimsPlatform.slnx
+# without a local SDK (on the compose network):
+docker run --rm --network chubb-apac-api_default -v "$PWD":/work -w /work/backend \
+  -e CLAIMS_TEST_POSTGRES="Host=postgres;Port=5432;Username=claims;Password=claims_dev" \
+  mcr.microsoft.com/dotnet/sdk:10.0 dotnet test
+```
+
 ## Repository layout
 ```
 backend/
-  src/Claims.Domain          entities, state machine, domain events (no dependencies)
-  src/Claims.Infrastructure  EF Core/Postgres, outbox, Kafka
-  src/Claims.Api             HTTP endpoints, auth, background services
-  tests/                     domain unit tests, API integration tests
+  src/Claims.Domain          entities, enums, events, exceptions (plain data, no dependencies)
+  src/Claims.Application     services (business rules), repository interfaces
+  src/Claims.Infrastructure  EF Core/Postgres, repositories, outbox, Kafka workers
+  src/Claims.Api             controllers, DTOs, auth
+  tests/                     service unit tests, API + Postgres integration tests
 frontend/                    Angular app (later)
 docs/                        architecture, AI journal
 docker-compose.yml

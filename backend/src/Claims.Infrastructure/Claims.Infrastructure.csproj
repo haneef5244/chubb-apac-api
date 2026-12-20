@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Claims.Domain\Claims.Domain.csproj" />
+    <ProjectReference Include="..\Claims.Application\Claims.Application.csproj" />
   </ItemGroup>
 
   <ItemGroup>

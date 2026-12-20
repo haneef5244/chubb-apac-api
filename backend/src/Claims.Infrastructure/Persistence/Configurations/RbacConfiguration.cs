@@ -1,4 +1,4 @@
-using Claims.Domain.Identity;
+using Claims.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -59,7 +59,6 @@ internal sealed class RoleConfiguration : IEntityTypeConfiguration<Role>
             .WithOne()
             .HasForeignKey(rp => rp.RoleId)
             .OnDelete(DeleteBehavior.Cascade);
-        builder.Navigation(r => r.Permissions).UsePropertyAccessMode(PropertyAccessMode.Field);
 
         builder.HasData(RbacSeed.Roles.Select(r => new { r.Id, r.Name }));
     }

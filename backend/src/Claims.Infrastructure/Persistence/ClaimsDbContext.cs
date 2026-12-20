@@ -1,6 +1,4 @@
-using Claims.Domain.Claims;
-using Claims.Domain.Identity;
-using Claims.Domain.Notifications;
+using Claims.Domain.Entities;
 using Claims.Infrastructure.Outbox;
 using Claims.Infrastructure.Persistence.Configurations;
 using Microsoft.EntityFrameworkCore;

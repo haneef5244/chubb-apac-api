@@ -1,6 +1,4 @@
-using Claims.Domain.Claims;
-using Claims.Domain.Identity;
-using Claims.Domain.Notifications;
+using Claims.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -12,6 +10,7 @@ internal sealed class NotificationConfiguration : IEntityTypeConfiguration<Notif
     {
         builder.ToTable("notifications");
         builder.HasKey(n => n.Id);
+        builder.Property(n => n.Id).ValueGeneratedNever();
         builder.Property(n => n.Message).HasMaxLength(500).IsRequired();
 
         builder.HasOne<User>().WithMany().HasForeignKey(n => n.UserId).OnDelete(DeleteBehavior.Cascade);

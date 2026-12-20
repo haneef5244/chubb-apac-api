@@ -1,5 +1,4 @@
-using Claims.Domain.Claims;
-using Claims.Domain.Identity;
+using Claims.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -13,6 +12,7 @@ internal sealed class ClaimConfiguration : IEntityTypeConfiguration<Claim>
     {
         builder.ToTable("claims");
         builder.HasKey(c => c.Id);
+        builder.Property(c => c.Id).ValueGeneratedNever();
 
         builder.Property(c => c.ClaimNumber).HasMaxLength(30).IsRequired();
         builder.HasIndex(c => c.ClaimNumber).IsUnique();
@@ -35,7 +35,7 @@ internal sealed class ClaimConfiguration : IEntityTypeConfiguration<Claim>
             .WithOne()
             .HasForeignKey(s => s.ClaimId)
             .OnDelete(DeleteBehavior.Cascade);
-        builder.Navigation(c => c.StatusChanges).UsePropertyAccessMode(PropertyAccessMode.Field);
+
 
         builder.HasIndex(c => c.SubmittedAt);                          // work lists: oldest first
         builder.HasIndex(c => new { c.ClaimantId, c.SubmittedAt });    // claimant's "my claims"
@@ -50,6 +50,7 @@ internal sealed class ClaimStatusChangeConfiguration : IEntityTypeConfiguration<
     {
         builder.ToTable("claim_status_changes");
         builder.HasKey(s => s.Id);
+        builder.Property(s => s.Id).ValueGeneratedNever();
         builder.Property(s => s.Note).HasMaxLength(1000);
         builder.HasIndex(s => new { s.ClaimId, s.OccurredAt });
     }

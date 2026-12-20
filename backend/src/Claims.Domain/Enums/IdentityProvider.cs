@@ -1,4 +1,4 @@
-namespace Claims.Domain.Identity;
+namespace Claims.Domain.Enums;
 
 /// <summary>How a user logs in.</summary>
 public enum IdentityProvider
