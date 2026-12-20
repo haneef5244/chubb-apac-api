@@ -1,0 +1,6 @@
+@host = http://localhost:5087
+
+GET {{host}}/health
+
+###
+GET {{host}}/openapi/v1.json
