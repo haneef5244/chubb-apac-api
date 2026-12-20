@@ -140,8 +140,7 @@ Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.
 ## 3. Core Entities
 
 ```
-users ─┬─ 0..1 claimant_profiles
-       └─ *  user_roles * ── roles ── * role_permissions * ── permissions
+users ── * user_roles * ── roles ── * role_permissions * ── permissions
 
 users (claimant) 1 ── * claims * ── 0..1 users (assigned officer)
                           │      * ── 0..1 users (decided by)
@@ -172,14 +171,7 @@ outbox_messages   (infrastructure, no FKs)
 
 Why one table: roles attach to one place, and a claim's claimant, assigned officer and decider all reference the same table.
 
-#### claimant_profiles  *(1:1 with users; claimant-specific details)*
-| Field | Type |
-|---|---|
-| UserId | Guid (PK + FK) |
-| DateOfBirth | DateOnly |
-| Address | string |
-
-**No `staff_profiles` table for now:** no staff-specific details are stored beyond `users` (name and email from the Azure AD token). The table gets added when staff details are needed (e.g. employee id, department, market). See §10.
+**No profile tables for now.** The claim flow comes first, so `users` holds everything we need: name, email, phone. When user-type-specific details are needed, they go in 1:1 profile tables (`claimant_profiles`: date of birth, address; `staff_profiles`: employee id, department, market) rather than nullable columns on `users`. See §10.
 
 #### roles, permissions, role_permissions, user_roles  *(RBAC)*
 - `roles`: Id, Name (`Claimant`, `Officer`, `Manager`). **Flat**: no hierarchy; Manager is granted Officer's permissions explicitly.
@@ -316,7 +308,7 @@ Rules enforced inside `Claim` (not in endpoints), so they are unit-testable:
   - `AzureAd`: `users.ExternalSubjectId = oid`. Refresh name/email on each login.
 
 ### Flows
-1. **Claimant registration:** validate → hash password → one tx: `users` (Local) + `claimant_profiles` + `user_roles(Claimant)` → return our JWT (logged in straight away). Duplicate `(Local, email)` → 409.
+1. **Claimant registration:** validate → hash password → one tx: `users` (Local) + `user_roles(Claimant)` → return our JWT (logged in straight away). Duplicate `(Local, email)` → 409.
 2. **Claimant login:** look up by `(Local, email)` → verify hash → JWT. Unknown email and wrong password both return the same 401 "Invalid email or password".
 3. **Staff first login:** Microsoft sign-in → `GET /api/me` → not found by `oid` → insert `users` (AzureAd, from token claims), **no roles** → `permissions: []` → Angular shows "Access pending". If the email/oid is in the bootstrap-manager config, `Manager` is granted instead (solves the first-manager problem).
 4. **Manager grants a role:** `PUT /api/manager/staff/{id}/roles` with `{ roles }`. Checks: target is `AzureAd`, roles are staff roles. Replaces `user_roles` (recording `AssignedById`).
@@ -392,7 +384,7 @@ No separate "Application" layer / MediatR: endpoints call the aggregate and `DbC
 3. **Assignment:** automatic, least-loaded, market ignored, triggered by a Kafka consumer. See §4.
 4. **No officer available at assignment time:** the assigner consumer pauses until an officer exists. See §4.
 5. **Roles live in our DB (RBAC), not Azure AD.** Azure AD authenticates only. See §6.
-6. **No staff profile details stored** for now (no employee id / department); no `staff_profiles` table.
+6. **No profile tables** (claimant or staff) for now: the claim flow is the priority. `users` holds name, email and phone.
 7. **No permission cache** for now. See §10.
 
 ## 10. Future enhancements
@@ -405,7 +397,9 @@ No separate "Application" layer / MediatR: endpoints call the aggregate and `DbC
     - a periodic sweep (~1 min) re-runs the same query for unassigned claims
   - No extra event type is needed. (An `OfficerOnboarded` event would only make the retry faster than the sweep.)
 - **Manager reassignment** of a claim to another officer.
-- **Staff details** (employee id, department, market) in a 1:1 `staff_profiles` table. Sourced from Azure AD (optional token claims or Microsoft Graph), or entered by a manager when granting a role.
+- **Profile tables (1:1 with `users`):**
+  - `claimant_profiles`: date of birth, address.
+  - `staff_profiles`: employee id, department, market. Sourced from Azure AD (optional token claims or Microsoft Graph), or entered by a manager when granting a role.
 - **Admin UI for the role → permission mapping** (currently seeded via migrations).
 - **Permission cache (scaling).** Redis cache-aside: read Redis, on a miss read the DB and write Redis.
   - **Why not in-memory:** each API instance has its own copy, so a role revocation only clears one instance.
