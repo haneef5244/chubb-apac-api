@@ -1,6 +1,6 @@
 # Claims Platform — Architecture & Domain Design
 
-> Status: **Draft v1 — for review before domain implementation**
+> Status: **v2 — open questions resolved; ready for domain implementation**
 
 ## 1. Scope (what we build, what we deliberately don't)
 
@@ -9,8 +9,8 @@
 | Actor | Can do |
 |---|---|
 | **Claimant** | Register / log in (local account) → submit a claim → see its status, timeline and notifications |
-| **Claims Officer** | Log in via Azure AD (Entra ID) → see the incoming queue → pick up a claim → approve or reject it |
-| **Claims Manager** | Everything an officer can + an overview: workload per officer, claims by status, outstanding exposure |
+| **Claims Officer** | Log in via Azure AD (Entra ID) → see claims auto-assigned to them → approve or reject |
+| **Claims Manager** | Approve/reject **any** claim (e.g. officer on leave, high-value) + an overview: workload per officer, claims by status, unassigned claims, outstanding exposure |
 
 **Out of scope (named so the cut is explicit — candidates for "more time"):**
 - "Request more information" loop (adds `InfoRequested` state + claimant document upload)
@@ -36,9 +36,11 @@
  │   OutboxPublisher (BackgroundService) ◄── outbox ◄─┘                     │
  │        │                                                                 │
  │        ▼ publish                                                         │
- │   ┌─────────┐   consume   NotificationProjector (BackgroundService)      │
- │   │  Kafka  │ ──────────► writes Notification rows for the claimant      │
- │   └─────────┘                                                            │
+ │   ┌─────────┐   consume   ClaimAssigner (BackgroundService)              │
+ │   │  Kafka  │ ──────────► ClaimSubmitted → assign least-loaded officer   │
+ │   │         │                                                            │
+ │   │         │ ──────────► NotificationProjector (BackgroundService)      │
+ │   └─────────┘             writes Notification rows for the claimant      │
  └───────────────────────────────┬──────────────────────────────────────────┘
                                  ▼
                              PostgreSQL
@@ -49,6 +51,16 @@
 - 2–3 hour budget: a second service costs time on plumbing, not domain.
 - Boundaries are still drawn **in code** (Domain / Infrastructure / Api), and the Kafka consumer is already decoupled — notifications or reporting could be extracted into their own service by moving the consumer, without touching the claims write path.
 
+### Where the background workers run (known risk)
+`OutboxPublisher`, `ClaimAssigner` and `NotificationProjector` run as `BackgroundService`s **inside the API process** for now, so a single `docker compose up` starts everything.
+
+This is a deliberate shortcut, not the target design:
+- A crash or memory leak in a worker takes the API down. The API is the part that must stay up.
+- Workers and request handling compete for CPU, memory and the DB connection pool.
+- They can't be scaled independently.
+
+**Planned enhancement:** move both workers into a separate `Claims.Worker` host (`dotnet new worker`), deployed and scaled on its own. The worker code lives in `Claims.Infrastructure`, so this is a new host project, not a rewrite. See §10.
+
 ### REST vs Kafka — the rule
 **REST for anything a user is waiting on; Kafka for consequences of a state change.**
 
@@ -56,11 +68,68 @@
 |---|---|---|
 | Register / login | REST | Synchronous by nature |
 | Submit claim | REST | Claimant needs the claim number back immediately; validation errors must be shown inline |
-| Pick up / approve / reject | REST | Must be validated against current state *now* (two officers racing → 409 Conflict) |
+| Approve / reject | REST | Must be validated against current state *now* (officer and manager racing → 409 Conflict) |
 | Read queues, claim detail, overview | REST | Queries |
-| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: claimant notifications today; email/SMS, payments, fraud checks, BI tomorrow — added as new consumers without changing the claims service |
+| **Officer assignment** | **Kafka** (`ClaimAssigner` consumes `ClaimSubmitted`) | Nobody is waiting on it; keeps submission fast; this is the system's "async claims processing" step |
+| `ClaimSubmitted`, `ClaimAssigned`, `ClaimApproved`, `ClaimRejected` | **Kafka** (`claims.events`, key = claimId) | Fan-out side effects that tolerate seconds of delay: assignment and claimant notifications today; email/SMS, payments, fraud checks, BI tomorrow — added as new consumers without changing the claims service |
 
 **Transactional outbox:** a state change and its event are written in the *same* DB transaction; a background publisher ships outbox rows to Kafka. This avoids the dual-write problem (DB committed but Kafka publish failed, or vice-versa). Delivery is at-least-once, so consumers are idempotent (dedupe on event id).
+
+Alternatives considered and rejected (details in the AI journal):
+- **Publish to Kafka in the request:**
+  - inside a DB transaction callback
+  - with Kafka transactions
+  - with both commits in one try/catch, in either order
+
+  Two independent systems can't commit atomically. Whichever commits first can't be undone if the second fails, crashes skip the catch entirely, and an ambiguous commit can't be safely compensated. Kafka can't recall a committed message either.
+- **Approve in a Kafka consumer (command via Kafka):** the officer loses an immediate result, approvals stop when Kafka is down, and the consumer needs its own outbox for the `ClaimApproved` fact anyway.
+
+**Outbox publisher details:**
+- **Polling:** reads unpublished rows (`PublishedAt IS NULL`) in `OccurredAt` order and publishes them with key = claimId, so events for one claim stay ordered.
+- **Marking published:** sets `PublishedAt` only after the broker acks.
+- **Idempotent producer** (`EnableIdempotence = true`): producer retries don't create duplicates in Kafka.
+- **Multiple instances:** `SELECT ... FOR UPDATE SKIP LOCKED` lets them run without publishing the same row twice.
+- **Cleanup:** published rows older than N days are deleted periodically.
+- **Production option:** CDC (Debezium reading the Postgres WAL) instead of polling.
+
+**Consumers:**
+- Each consumer has its own consumer group (`claims-assigner`, `claims-notifications`) with independent offsets, so one stalled consumer never blocks another.
+- Auto-commit is off; offsets are committed explicitly after processing.
+
+### Kafka: topic, events, producer, consumers
+
+**Topic:** `claims.events`. There is one topic, with key = `ClaimId`, so all events for a claim land on the same partition and are read in order (`Submitted → Assigned → Approved`). 3 partitions locally. The broker is the `kafka` container in docker-compose (single node, KRaft mode).
+
+**Event types**
+
+| Event | Produced when | Written (to outbox) by | Payload |
+|---|---|---|---|
+| `ClaimSubmitted` | Claimant submits | API `POST /api/claims` | ClaimNumber, ClaimantId, Market, Type, ClaimedAmount, Currency |
+| `ClaimAssigned` | Officer assigned | `ClaimAssigner` | OfficerId, OfficerName |
+| `ClaimApproved` | Officer/manager approves | API `/approve` | ApprovedAmount, DecidedBy |
+| `ClaimRejected` | Officer/manager rejects | API `/reject` | Reason, DecidedBy |
+
+Envelope on every message: `eventId` (= outbox row id, used for dedupe), `type`, `claimId`, `occurredAt`, `payload`.
+
+**Workers**
+
+| Worker | Kafka role | Consumer group | Handles → writes |
+|---|---|---|---|
+| `OutboxPublisher` | **Only producer** | — | Unpublished outbox rows → `claims.events` |
+| `ClaimAssigner` | Consumer | `claims-assigner` | `ClaimSubmitted` → claim update + `ClaimAssigned` outbox row |
+| `NotificationProjector` | Consumer | `claims-notifications` | `ClaimAssigned` / `ClaimApproved` / `ClaimRejected` → `Notification` rows |
+
+Nothing writes to Kafka directly, consumers included: every event goes through the outbox. Each consumer group receives every message and acts only on the types it handles.
+
+**Producer config:** `EnableIdempotence = true`, `Acks = All` (the broker acks only once the leader and all in-sync replicas have stored the message). `await ProduceAsync(...)` completes when the broker's ack arrives; only then is `PublishedAt` set. On a failed produce the batch stops, so per-claim order is preserved.
+
+**Delivery guarantees:** at-least-once end to end, with duplicates absorbed.
+
+| Duplicate source | Handling |
+|---|---|
+| Publisher crashes after the ack, before setting `PublishedAt` | Consumers dedupe by `eventId` |
+| Producer network retry | Idempotent producer: broker drops it |
+| Consumer crashes after its DB write, before committing the offset | `ClaimAssigner`: claim no longer `Submitted`, so skip. `NotificationProjector`: unique `SourceEventId` |
 
 ### Frontend ↔ backend contract
 Backend is the source of truth: OpenAPI is generated from the API (`/openapi/v1.json`) and the Angular client/types are generated from that document — no hand-written DTOs on the frontend.
@@ -124,8 +193,8 @@ No registration endpoint for staff: the record is **upserted just-in-time** on f
 | Id, ClaimId | Guid |
 | FromStatus | enum? (null on submission) |
 | ToStatus | enum |
-| ActorType | Claimant \| Staff |
-| ActorId | Guid |
+| ActorType | Claimant \| Staff \| System (auto-assignment) |
+| ActorId | Guid? (null for System) |
 | Note | string? |
 | OccurredAt | DateTimeOffset |
 
@@ -143,19 +212,32 @@ Id, Type, Key (claimId), Payload (jsonb), OccurredAt, PublishedAt?
 ## 4. Claim State Machine
 
 ```
-              pick up (officer)              approve (assigned officer / manager)
- Submitted ──────────────────► UnderReview ─────────────────────────────► Approved
-                                    │
-                                    └────────────────────────────────────► Rejected
-                                     reject (reason required)
+            auto-assign (ClaimAssigner)       approve (assigned officer / any manager)
+ Submitted ──────────────────────────► UnderReview ─────────────────────────────────► Approved
+                                           │
+                                           └────────────────────────────────────────► Rejected
+                                            reject (reason required)
 ```
 
 Rules enforced inside `Claim` (not in endpoints), so they are unit-testable:
-- Only `Submitted` claims can be picked up; picking up assigns the officer.
-- Only the **assigned officer** or a **manager** can decide.
+- Only `Submitted` claims can be assigned; assignment sets the officer and moves to `UnderReview`.
+- Only the **assigned officer** or **any manager** can decide.
 - Approve: `0 < ApprovedAmount ≤ ClaimedAmount`. Reject: reason required.
 - `Approved` / `Rejected` are terminal.
 - Every transition appends a `ClaimStatusChange` and raises a domain event → outbox.
+
+### Auto-assignment
+- **Trigger:** `ClaimAssigner` consumes `ClaimSubmitted` from Kafka.
+- **Strategy: least-loaded.** The active officer with the fewest `UnderReview` claims; ties go to the officer assigned least recently.
+- **Market is ignored:** any officer can be assigned any market's claim (the brief doesn't require market matching). Market-aware routing is a future enhancement.
+- **Idempotent:** if the claim is no longer `Submitted` (event redelivered), the consumer skips it.
+- **No officer available: pause, don't skip.**
+  - Before consuming, `ClaimAssigner` checks whether any active officer exists. If none, it calls `consumer.Pause()` and re-checks every ~10s, then `Resume()`s once an officer has logged in (JIT `StaffMember` creation).
+  - The claim waits as `Submitted` / unassigned in the DB and is visible in the manager overview as "unassigned".
+  - Uses `Pause()` instead of just not calling `Consume()`: a consumer that stops polling for longer than `max.poll.interval.ms` (5 min) is evicted from the group and triggers a rebalance. A paused consumer keeps polling and stays in the group.
+  - If officers disappear between the check and the assignment, the consumer doesn't commit and pauses again.
+  - Pausing only stalls the `claims-assigner` group; notifications are a separate group and keep flowing.
+  - Valid because "is there an officer?" has the same answer for every claim (all officers cover all markets). See the market-aware caveat in §10.
 
 ## 5. Liability exposure (manager overview)
 
@@ -189,8 +271,7 @@ Two JWT bearer schemes; a policy scheme selects by token issuer. Authorization p
 | GET | `/api/notifications` | Claimant |
 | GET | `/api/staff/claims?status=&assignedToMe=` | Staff |
 | GET | `/api/staff/claims/{id}` | Staff |
-| POST | `/api/staff/claims/{id}/pick-up` | Officer / Manager |
-| POST | `/api/staff/claims/{id}/approve` · `/reject` | Assigned officer / Manager |
+| POST | `/api/staff/claims/{id}/approve` · `/reject` | Assigned officer / any Manager |
 | GET | `/api/manager/overview` | Manager |
 
 Errors as RFC 7807 `ProblemDetails`; invalid transitions → 409, validation → 400.
@@ -213,6 +294,19 @@ docs/                        this file, AI_JOURNAL.md
 No separate "Application" layer / MediatR: endpoints call the aggregate and `DbContext` directly. At this size the extra layer is ceremony; it's an easy refactor if handlers grow.
 
 ## 9. Open questions / assumptions to confirm
-1. Which six markets? (Assumed SG, HK, MY, TH, ID, AU.)
-2. Can a manager decide claims directly, or only oversee? (Assumed: can decide.)
-3. Is pick-up self-assignment, or does a manager assign? (Assumed: self-assignment from the queue; manager reassignment is a later feature.)
+1. **Markets:** six countries (decided). The specific countries aren't given; placeholder codes SG, HK, MY, TH, ID, AU.
+2. **Managers** can approve/reject any claim, not just oversee (decided).
+3. **Assignment:** automatic, least-loaded, market ignored, triggered by a Kafka consumer (decided). See §4.
+4. **No officer available at assignment time:** the assigner consumer pauses until an officer exists (decided). See §4.
+
+## 10. Future enhancements
+- **Split background workers out of the API process** into a `Claims.Worker` service, so a worker crash can't take the API down and each scales independently (see §2).
+- **Market-aware assignment:** route claims only to officers of the claim's country. Market would come from Entra (group or user attribute in the token).
+  - **Caveat:** this breaks the pause/resume approach. Partitions are keyed by claim id, so HK and SG claims share partitions; pausing for a missing HK officer would block SG claims queued behind it.
+  - Switch to a **DB backlog** instead:
+    - assign on `ClaimSubmitted` with a market-filtered officer query
+    - if no officer matches, commit the offset and leave the claim unassigned (`Submitted`, no officer)
+    - a periodic sweep (~1 min) re-runs the same query for unassigned claims
+  - No extra event type is needed. (An `OfficerOnboarded` event would only make the retry faster than the sweep.)
+
+- **Manager reassignment** of a claim to another officer.

@@ -15,7 +15,14 @@ Running log of how AI (Claude Code, Opus 5.5) was directed: what I asked, what I
 
 ### 2. Backend choice
 **Decided:** .NET (over Spring Boot).
-*Why:* <!-- TODO: your reason (e.g. familiarity, team stack) -->
+*Why:*
+- .NET is a mature Microsoft framework with first-party or well-established libraries for everything this brief needs:
+  - EF Core + Npgsql for Postgres
+  - Microsoft.Identity.Web for Azure AD / Entra ID
+  - Confluent.Kafka
+  - built-in `BackgroundService` for workers
+  - built-in OpenAPI generation
+- Familiarity with the language.
 
 ### 3. Staff identity
 **Directed:** Staff do not register in our app; identity comes from Azure AD (Entra ID).
@@ -24,7 +31,7 @@ Running log of how AI (Claude Code, Opus 5.5) was directed: what I asked, what I
 ### 4. Architecture doc before code
 **Directed:** Design the entities and core domain before implementing anything.
 **Result:** `docs/ARCHITECTURE.md` with 5 domain tables + outbox, a 4-state machine (`Submitted → UnderReview → Approved | Rejected`), exposure rules, and API surface. Domain implementation is held until the design is reviewed.
-**Challenged in review:** <!-- TODO: anything you push back on after reading the doc -->
+**Challenged in review:** See entries 6–13: the outbox and its alternatives, table naming, worker hosting, auto-assignment, and no-officer handling.
 
 ### 5. Skeleton
 **AI did:** Scaffolded the solution (Domain / Infrastructure / Api + 2 test projects) using the .NET SDK Docker image, because no .NET SDK was installed locally. Added docker-compose (Postgres 17, Kafka 4.1 KRaft, API) and a health endpoint plus a smoke test. Verified `docker compose up` brings the stack up and `/health` returns 200.
@@ -50,4 +57,73 @@ Points the AI raised along the way:
 - The callback can only undo DB writes, and only when an exception is thrown.
 
 **Takeaway:** The callback idea is sound, but only if everything inside it lives in one database. The outbox does that by turning "publish an event" into "insert a row".
-**Decision:** <!-- TODO: your call — e.g. "kept the outbox" -->
+**Decision:** Kept the transactional outbox, after testing three alternatives (entries 7–9). Every option that publishes to Kafka in the request has a window where the two systems can end up out of sync.
+
+### 7. Challenged: Kafka transactions instead of the outbox
+**Asked:** Doesn't Kafka have commit/rollback?
+**AI answer:** Yes (`TransactionalId`, `BeginTransaction` / `CommitTransaction` / `AbortTransaction`), but Kafka transactions only cover Kafka: atomic writes across topics/partitions and consume-process-produce. They can't include a Postgres commit, and Kafka doesn't support XA/2PC. Kept: the outbox. Adopted from this: **idempotent producer** for the outbox publisher.
+
+### 8. Challenged: both commits in one try/catch
+**My proposals, in sequence:**
+- Wrap the Postgres commit and the Kafka commit in one try/catch and abort both on error.
+- Reverse the order of the two commits.
+- Add an explicit DB rollback in the catch.
+
+**AI review of my code:**
+- Real bugs:
+  - `CommitTransaction()` was never called, so every event would be lost.
+  - The message was produced on a different producer from the one with the transaction.
+  - A fixed `TransactionalId` shared across concurrent requests fences them against each other.
+  - EF's retry strategy would re-run the Kafka steps.
+- With the bugs fixed, the gap remains:
+  - Whichever system commits first can't be undone if the second fails. Postgres: `RollbackAsync` after a commit throws. Kafka: the log is append-only and consumers may already have read the message.
+  - Reversing the order only swaps "lost event" for "phantom event".
+  - Crashes skip the catch.
+  - A commit that times out may actually have succeeded.
+
+**What I took away:** Commit is the point of no return in both systems; rollback only undoes uncommitted work. The fix is one commit, not a cleverer ordering of two.
+
+### 9. Challenged: do the approval in a Kafka consumer
+**My proposal:** If the dual write is the problem, publish the approval to Kafka and let a consumer update the DB.
+**AI analysis:** This removes the dual write from the API, but:
+- the officer gets a 202 instead of a result
+- approvals stop when Kafka is down
+- the consumer needs an outbox anyway to publish the `ClaimApproved` fact (a command can still be rejected, so notifications must key off the fact)
+
+**Decision:** Approvals stay synchronous REST. Async command processing fits automated steps nobody waits on. That led to using it for **auto-assignment**.
+
+### 10. Naming the outbox table
+**My suggestion:** Call it `events`.
+**AI pushback:** "Outbox" is the recognised pattern name. `events` suggests event sourcing (an events table as source of truth) and collides with `ClaimStatusChange` and the `claims.events` topic. Middle ground: `outbox_events`.
+**Decision:** Keep the standard name: entity `OutboxMessage`, table `outbox_messages`.
+
+### 11. Where the background workers run
+**AI proposed:** `BackgroundService`s inside the API process (one deployable, simple local run).
+**Overrode, partially:** A worker crash or leak can take down the API, which must stay up. Agreed to keep it in-process **for the assessment only**, recorded as a known risk with a planned split into a `Claims.Worker` host.
+
+### 12. Resolving the open questions
+- **Markets:** six countries; placeholder codes.
+- **Managers:** can approve or reject any claim (AI recommended this; otherwise claims get stuck when an officer is away).
+- **Assignment:** I decided on **automatic** assignment, not officer self-pick-up.
+  - AI proposed least-loaded, triggered by a Kafka consumer on `ClaimSubmitted`. Accepted.
+  - Market ignored for now, since the brief doesn't require it.
+  - The pick-up endpoint was removed and status history gained a `System` actor.
+
+### 13. Challenged: what if no officer exists at assignment time?
+**My first idea:** Don't commit the offset, so the message stays in Kafka and is retried.
+**AI pushback:**
+- Offsets are one position per partition, not per-message acks, so committing a later offset implicitly commits the skipped one.
+- Not committing doesn't cause redelivery while the consumer runs; only a restart or rebalance re-reads it.
+- Kafka isn't a per-message-ack queue like SQS/RabbitMQ (Kafka 4 share groups are the exception, but still preview).
+
+**My second idea:** Check for officers *before* consuming, and don't consume until one exists.
+**AI correction of its own earlier claim:** The AI had said a stuck assigner would block claimant notifications. That was **wrong**: `ClaimAssigner` and `NotificationProjector` are separate consumer groups with independent offsets.
+**Result: my approach adopted:** `consumer.Pause()` / `Resume()`. Use `Pause` rather than not polling, to avoid eviction after `max.poll.interval.ms`.
+- Limitation identified: it breaks only with market-aware routing (an HK claim with no HK officer would block SG claims on the same partition).
+- Future plan for that case: market-filtered query at assignment + a periodic sweep for unassigned claims. I pushed back on the AI's `OfficerOnboarded` event; a sweep alone is enough.
+
+### 14. Understanding producer acks
+- I clarified the direction: the **broker** acks to the **producer**.
+- `await ProduceAsync(...)` sends and waits for that ack; our code writes no ack logic.
+- `Acks = All` is a durability setting (how many replicas must store the message), not a delivery guarantee.
+- At-least-once comes from acks + retries + marking `PublishedAt` only after the ack. Dedupe on the consumer side makes the effect exactly-once.
